@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Build, download, and serve WebBrain-LingLoop using a file-backed GPU expert cache."""
+
+import argparse
+import fcntl
+import hashlib
+import os
+import platform
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+BINARY = ROOT / "build/bin/llama-server"
+MODEL_FILE = "WebBrain-LingLoop-8B-A1.3B-Q4_K_M.gguf"
+MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-GGUF"
+MODEL_REV = "3783a00f28d61b0130b40546727e1e60214ae988"
+MODEL_BYTES = 5615963232
+MODEL_SHA = "787d1f1f966efbc893e46bfc809a68b821ff9c77a4ebbf24acac62f82fc363ad"
+
+
+def verify_model(path):
+    if path.stat().st_size != MODEL_BYTES:
+        raise ValueError(f"Unexpected file size in {path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as data:
+        for chunk in iter(lambda: data.read(4 * 1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != MODEL_SHA:
+        raise ValueError(f"SHA-256 mismatch in {path}. Move the damaged download aside and retry.")
+
+
+def download(directory):
+    target = directory / MODEL_FILE
+    if target.exists():
+        verify_model(target)
+    else:
+        partial = target.with_suffix(".gguf.part")
+        if not partial.exists() or partial.stat().st_size < MODEL_BYTES:
+            subprocess.run(["curl", "--fail", "--location", "--retry", "3", "--continue-at", "-",
+                            "--output", str(partial),
+                            f"https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REV}/{MODEL_FILE}"], check=True)
+        verify_model(partial)
+        partial.replace(target)
+    print(f"Verified {target.resolve()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    # Forward build options so the native build also works as a standalone script.
+    sub.add_parser("build", help="compile the CUDA or Metal server", add_help=False)
+    if sys.argv[1:2] == ["build"]:
+        os.execv(sys.executable, [sys.executable, str(ROOT / "scripts/build.py"), *sys.argv[2:]])
+    fetch = sub.add_parser("download", help="fetch and verify the Q4_K_M GGUF")
+    fetch.add_argument("--model-dir", type=Path, default=ROOT / "models")
+    sub.add_parser("devices", help="list native compute devices")
+    serve = sub.add_parser("serve", help="start the single-GPU OpenAI-compatible server")
+    serve.add_argument("-m", "--model", type=Path, default=ROOT / "models" / MODEL_FILE)
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8080)
+    serve.add_argument("--alias", default="lingloop")
+    serve.add_argument("--device", default="MTL0" if platform.system() == "Darwin" else "CUDA0")
+    serve.add_argument("--ctx-size", type=int, default=2048, help="tokens shared by input and output")
+    serve.add_argument("--expert-cache-mib", type=int, default=384)
+    serve.add_argument("--ubatch-size", type=int, choices=[1, 2, 4, 8], default=None,
+                       help="prompt tokens processed together (default 4, or 1 for caches below 192 MiB)")
+    serve.add_argument("--verbose", action="store_true", help="show backend allocations and cache statistics")
+    serve.add_argument("--vram-mib", type=int, default=1400,
+                       help="GPU budget including 256 MiB of runtime headroom (default 1400)")
+    serve.add_argument("--threads", type=int, help="host threads for the output head and CPU operations")
+    args = parser.parse_args()
+    if args.command == "download":
+        directory = args.model_dir.expanduser()
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / ("." + MODEL_FILE + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            download(directory)
+        return
+    if not BINARY.exists():
+        parser.error("build the native executable first with ./lingloop build")
+    if args.command == "devices":
+        os.execv(BINARY, [str(BINARY), "--list-devices"])
+    model = args.model.expanduser().resolve()
+    if not model.is_file():
+        parser.error(f"missing {model}. Run ./lingloop download or pass --model PATH")
+    if not args.device or args.device.lower() == "none" or "," in args.device:
+        parser.error("--device must name one GPU from ./lingloop devices")
+    if not 0 < args.port <= 65535 or args.ctx_size < 32 or args.vram_mib <= 256 or args.expert_cache_mib < 1:
+        parser.error("require port 1..65535, at least 32 context tokens, a positive cache, and a budget above 256 MiB")
+    microbatch = args.ubatch_size or (4 if args.expert_cache_mib >= 192 else 1)
+    cmd = [str(BINARY), "--model", str(model), "--alias", args.alias, "--host", args.host,
+           "--port", str(args.port), "--device", args.device, "--split-mode", "none", "--gpu-layers", "99",
+           "--override-tensor", r"^output\.weight$=CPU", "--cpu-moe", "--no-repack", "--no-op-offload",
+           "--load-mode", "mmap", "--moe-cache-mib", str(args.expert_cache_mib), "--moe-cache-cpu-share", "0",
+           "--lingloop-vram-mib", str(args.vram_mib), "--ctx-size", str(args.ctx_size), "--parallel", "1",
+           "--batch-size", "16", "--ubatch-size", str(microbatch), "--fit", "off", "--no-warmup", "--cache-ram", "0",
+           "--no-cache-idle-slots", "--ctx-checkpoints", "0"]
+    if args.verbose:
+        cmd.extend(["--verbosity", "4"])
+    if args.threads is not None:
+        if args.threads < 1:
+            parser.error("--threads must be positive")
+        cmd.extend(["--threads", str(args.threads)])
+    env = dict(os.environ, LINGLOOP_STRICT_EXPERTS="1")
+    if args.device.startswith("CUDA"):
+        env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+    os.execve(BINARY, cmd, env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))

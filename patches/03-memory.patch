@@ -1,0 +1,145 @@
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -2749,6 +2749,16 @@
+         }
+     ).set_env("LLAMA_ARG_N_CPU_MOE"));
+     add_opt(common_arg(
++        {"--lingloop-vram-mib"}, "N",
++        "check planned GPU buffers plus 256 MiB of runtime headroom against N MiB before loading",
++        [](common_params & params, int value) {
++            if (value <= 256) {
++                throw std::invalid_argument("LingLoop GPU budget must exceed the 256 MiB runtime reserve");
++            }
++            params.lingloop_vram_mib = value;
++        }
++    ));
++    add_opt(common_arg(
+         {"--moe-cache-mib"}, "N",
+         "GPU cache size in MiB for the MoE experts kept in the CPU. with multiple GPUs, it is split among them like the layers (--tensor-split) (default: 0, disabled)",
+         [](common_params & params, int value) {
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1273,6 +1273,38 @@
+         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
+ }
+ 
++static bool lingloop_check_budget(const std::vector<common_memory_breakdown_row> & rows, uint32_t budget_mib, bool projected) {
++    constexpr size_t mib = 1024 * 1024;
++    constexpr size_t reserve = 256 * mib;
++    bool found = false;
++    for (const auto & row : rows) {
++        if (row.kind != common_memory_breakdown_row::DEVICE || row.model + row.context == 0) {
++            continue;
++        }
++        if (found) {
++            LOG_ERR("%s", "lingloop: select a single GPU with --device\n");
++            return false;
++        }
++        found = true;
++        const size_t buffers = row.model + row.context + row.compute;
++        size_t available = size_t(budget_mib) * mib;
++        if (projected && row.total > 0) {
++            available = std::min(available, size_t(std::max<int64_t>(0, row.free)));
++        }
++        LOG_INF("lingloop: %s %s buffers %.1f MiB (weights %.1f, cache/state %.1f, compute %.1f), reserve 256 MiB, available %.1f MiB\n",
++                row.name.c_str(), projected ? "planned" : "allocated", buffers / double(mib), row.model / double(mib),
++                row.context / double(mib), row.compute / double(mib), available / double(mib));
++        if (buffers + reserve > available) {
++            LOG_ERR("%s", "lingloop: GPU budget exceeded. Reduce the context or expert cache size.\n");
++            return false;
++        }
++    }
++    if (!found) {
++        LOG_ERR("%s", "lingloop: no GPU with allocated model and cache buffers found\n");
++    }
++    return found;
++}
++
+ common_init_result::common_init_result(common_params & params, bool model_only) :
+     pimpl(new impl{}) {
+     auto mparams = common_model_params_to_llama(params);
+@@ -1280,6 +1312,17 @@
+ 
+     common_fit_apply(params, mparams, cparams);
+ 
++    if (params.lingloop_vram_mib) {
++        try {
++            const auto plan = common_fit_measure(params.model.get_paths(), &mparams, &cparams, nullptr, nullptr, GGML_LOG_LEVEL_ERROR);
++            if (!lingloop_check_budget(plan, params.lingloop_vram_mib, true)) {
++                return;
++            }
++        } catch (const std::exception & e) {
++            LOG_ERR("lingloop: GPU memory planning failed: %s\n", e.what());
++            return;
++        }
++    }
+     llama_model * model = common_model_load(params.model.get_paths(), mparams);
+     if (model == NULL) {
+         return;
+@@ -1394,6 +1437,10 @@
+         return;
+     }
+ 
++    if (params.lingloop_vram_mib && !lingloop_check_budget(common_memory_breakdown_rows(lctx), params.lingloop_vram_mib, false)) {
++        llama_free(lctx);
++        return;
++    }
+     pimpl->context.reset(lctx);
+ 
+     set_process_priority(params.cpuparams.priority);
+--- a/common/common.h
++++ b/common/common.h
+@@ -616,6 +616,7 @@
+     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
+     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+ 
++    uint32_t lingloop_vram_mib = 0;    // single-device budget including runtime headroom
+     size_t moe_cache_size      = 0;    // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+     float  moe_cache_cpu_share = 0.0f; // share of the MoE cache misses computed on the CPU instead of uploaded
+ 
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <future>
+ #include <regex>
+@@ -922,6 +923,10 @@
+     this->check_tensors = check_tensors;
+     this->no_alloc = no_alloc;
+     this->load_mtp = load_mtp;
++    const char * strict = std::getenv("LINGLOOP_STRICT_EXPERTS");
++    if (strict && strcmp(strict, "1") == 0 && arch_name != "bailingmoe3_loop") {
++        throw std::runtime_error("LingLoop streaming requires a bailingmoe3_loop GGUF, got " + arch_name);
++    }
+ }
+ 
+ std::string llama_model_loader::get_arch_name() const {
+@@ -1609,8 +1614,22 @@
+ 
+             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
+ 
+-            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
+-                    lazy.for_file(idx));
++            auto demand_paged = lazy.for_file(idx);
++            const char * strict = std::getenv("LINGLOOP_STRICT_EXPERTS");
++            if (strict && strcmp(strict, "1") == 0) {
++                // Exclude routed banks from MAP_POPULATE and eager OS read-ahead.
++                // The cache uploads slices directly from the normal file mapping.
++                size_t bytes = 0;
++                for (const auto & [name, weight] : weights_map) {
++                    if (weight.idx == idx && name.find("_exps.weight") != std::string::npos) {
++                        const size_t size = ggml_nbytes(weight.tensor);
++                        demand_paged.emplace_back(weight.offs, weight.offs + size);
++                        bytes += size;
++                    }
++                }
++                LLAMA_LOG_INFO("lingloop: %.2f MiB of file-backed experts excluded from prefetch\n", bytes / double(MiB));
++            }
++            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa, demand_paged);
+             mmaps_used.emplace_back(mapping->size(), 0);
+             if (mlock_mmaps) {
+                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());
