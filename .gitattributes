@@ -1,0 +1,2 @@
+lingloop text eol=lf
+patches/*.patch text eol=lf
