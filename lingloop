@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import os
+import platform
 import re
 import signal
 import subprocess
@@ -12,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.file_lock import file_lock
+from scripts.mlx_server import MLX_UNAVAILABLE, mlx_dependency_error
 from scripts.placement import PlanError, RESERVE_MIB, available_mib, measure, preferred_quant, select_device
 
 ROOT = Path(__file__).resolve().parent
@@ -19,6 +21,9 @@ BINARY = ROOT / "build/bin" / ("llama-server.exe" if os.name == "nt" else "llama
 MODEL_DIR = ROOT / "models"
 MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-GGUF"
 MODEL_REV = "d56d5d57ec98373a7db75a6a72f490e24c38e688"
+MLX_MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit"
+MLX_MODEL_REV = "477ac2d0f72876090c4204008510676ab39d53c4"
+MLX_MODEL_DIRNAME = "lingloop-mlx-4bit"
 BF16_OUTPUT_MIB = 461  # 460.5 MiB for both published checkpoints, rounded up for alignment
 ALLOCATION_ERROR = re.compile(
     r"out[\s_]*of[\s_]*(?:(?:device|host)[\s_]*)?memory|(?:could not|failed to) allocat|"
@@ -226,7 +231,69 @@ def add_model_options(parser):
     parser.add_argument("--quant", choices=["auto", *MODELS], default="auto")
     parser.add_argument("--model-dir", type=Path, default=MODEL_DIR)
     parser.add_argument("--device", help="GPU from lingloop devices (default: most available memory)")
-    parser.add_argument("--binary", type=Path, default=BINARY, help="path to the built llama-server")
+    parser.add_argument("--binary", type=Path, help="path to the built llama-server")
+    parser.add_argument("--backend", choices=["auto", "mlx", "gguf"], default="auto",
+                        help="auto prefers MLX on Apple Silicon (default: auto)")
+    parser.add_argument("--mlx-model", help="path to an MLX checkpoint directory or its Hugging Face repository")
+    parser.add_argument("--mlx-revision", help="Hub revision for an explicit --mlx-model")
+
+
+def is_apple_silicon():
+    return platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+
+
+def selected_backend(args):
+    gguf_options = args.device is not None or args.binary is not None or args.quant != "auto" or any(
+        getattr(args, key, None) is not None for key in ("model", "placement", "expert_cache_mib", "ubatch_size",
+                                                        "vram_mib", "threads")
+    )
+    if args.mlx_revision and not args.mlx_model:
+        raise ValueError("--mlx-revision requires --mlx-model")
+    if args.backend == "gguf" and args.mlx_model:
+        raise ValueError("--mlx-model requires the MLX backend")
+    if args.backend == "mlx" or args.mlx_model:
+        if gguf_options:
+            raise ValueError("GGUF model, device, quantization and placement options cannot be used with MLX")
+        return "mlx"
+    if args.backend == "gguf" or gguf_options or not is_apple_silicon():
+        return "gguf"
+    return "mlx"
+
+
+def mlx_checkpoint(args):
+    if args.mlx_model:
+        return args.mlx_model, args.mlx_revision
+    local = args.model_dir / MLX_MODEL_DIRNAME
+    if (local / "config.json").is_file():
+        return str(local), None
+    if MLX_MODEL_REPO and MLX_MODEL_REV:
+        return MLX_MODEL_REPO, MLX_MODEL_REV
+    return None, None
+
+
+def launch_mlx(args):
+    reference, revision = mlx_checkpoint(args)
+    if not reference:
+        print(f"No published MLX checkpoint is configured. Pass --mlx-model PATH or place its files in "
+              f"{args.model_dir / MLX_MODEL_DIRNAME}.", file=sys.stderr, flush=True)
+        return MLX_UNAVAILABLE
+    if args.command != "download" and (reason := mlx_dependency_error()):
+        print(reason, file=sys.stderr, flush=True)
+        return MLX_UNAVAILABLE
+
+    cmd = [sys.executable, str(ROOT / "scripts/mlx_server.py"), "--model", reference]
+    if revision:
+        cmd.extend(["--revision", revision])
+    if args.offline:
+        cmd.append("--offline")
+    if args.command == "download":
+        return subprocess.call(cmd + ["--download"])
+    cmd.extend(["--alias", args.alias, "--host", args.host, "--port", str(args.port), "--context", str(args.ctx_size)])
+    if args.verbose:
+        cmd.append("--verbose")
+    if args.plan_only:
+        cmd.append("--plan-only")
+    return run_server(cmd, os.environ.copy())[0]
 
 
 def main():
@@ -235,8 +302,9 @@ def main():
     sub.add_parser("build", help="compile the CUDA, Metal or Vulkan server", add_help=False)
     if sys.argv[1:2] == ["build"]:
         return subprocess.call([sys.executable, str(ROOT / "scripts/build.py"), *sys.argv[2:]])
-    fetch = sub.add_parser("download", help="fetch and verify a published GGUF")
+    fetch = sub.add_parser("download", help="fetch a published LingLoop checkpoint")
     add_model_options(fetch)
+    fetch.add_argument("--offline", action="store_true", help="resolve cached MLX files only")
     devices = sub.add_parser("devices", help="list native compute devices")
     devices.add_argument("--binary", type=Path, default=BINARY)
     serve = sub.add_parser("serve", help="start the single-GPU OpenAI-compatible server")
@@ -256,8 +324,41 @@ def main():
     serve.add_argument("--plan-only", action="store_true", help="show the chosen plan without starting the server")
     serve.add_argument("--offline", action="store_true", help="use only existing model files")
     args = parser.parse_args()
-    args.binary = args.binary.expanduser().resolve()
+    if args.command == "devices":
+        binary = args.binary.expanduser().resolve()
+        if not binary.is_file():
+            parser.error("build the native executable first with lingloop build")
+        return subprocess.call([str(binary), "--list-devices"])
+
+    try:
+        backend = selected_backend(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    args.binary = (args.binary or BINARY).expanduser().resolve()
+    args.model_dir = args.model_dir.expanduser().resolve()
+    if args.command == "serve":
+        if args.ctx_size is None:
+            args.ctx_size = 2048 if args.experiment else 32768
+        if not 0 < args.port <= 65535 or args.ctx_size < 32:
+            parser.error("require port 1..65535 and at least 32 context tokens")
+    if backend == "mlx":
+        status = launch_mlx(args)
+        if status != MLX_UNAVAILABLE or args.backend != "auto" or args.mlx_model or not args.binary.is_file():
+            return status
+        print("MLX is unavailable. Trying the installed GGUF backend.", file=sys.stderr, flush=True)
+
     if args.command == "download":
+        if args.offline:
+            if args.quant == "auto":
+                local_models = [args.model_dir / checkpoint.filename for checkpoint in MODELS.values()]
+            else:
+                local_models = [args.model_dir / MODELS[args.quant].filename]
+            for model in local_models:
+                if model.is_file():
+                    verify_model(model, MODELS_BY_FILENAME[model.name])
+                    print(f"Verified {model}", flush=True)
+                    return 0
+            parser.error("no cached GGUF checkpoint found")
         quant = args.quant
         if quant == "auto":
             if args.device and not args.binary.is_file():
@@ -267,20 +368,15 @@ def main():
         return 0
     if not args.binary.is_file():
         parser.error("build the native executable first with lingloop build")
-    if args.command == "devices":
-        return subprocess.call([str(args.binary), "--list-devices"])
     if args.model and args.quant != "auto":
         parser.error("use either --model or --quant")
     if args.expert_cache_mib is not None and (args.expert_cache_mib < 1 or args.placement == "resident"):
         parser.error("--expert-cache-mib must be positive and requires auto or stream placement")
-    if args.ctx_size is None:
-        args.ctx_size = 2048 if args.experiment else 32768
-    if not 0 < args.port <= 65535 or args.ctx_size < 32 or (args.vram_mib is not None and args.vram_mib <= RESERVE_MIB):
-        parser.error("require port 1..65535, at least 32 context tokens, and a budget above 256 MiB")
+    if args.vram_mib is not None and args.vram_mib <= RESERVE_MIB:
+        parser.error("require a budget above 256 MiB")
     if args.threads is not None and args.threads < 1:
         parser.error("--threads must be positive")
     args.placement = args.placement or ("stream" if args.expert_cache_mib is not None else "auto")
-    args.model_dir = args.model_dir.expanduser().resolve()
     device = select_device(args.binary, args.device)
     for cmd, env, model, placement, cache, required, budget in server_plans(args, device):
         print(f"LingLoop selected {model.name} on {device.name} ({device.description}): {placement}, "
