@@ -61,13 +61,33 @@ The model has 23 physical MoE layers with 128 experts each and selects eight per
 
 `--expert-cache-mib` selects streaming unless `--placement auto` is explicit. `--ubatch-size` sets the maximum prompt tokens per GPU graph. Caches below 192 MiB default to a one-token microbatch. The runtime rejects cache sizes or GPU kernels that cannot serve all routed projections. With `--verbose`, startup reports cache slots and allocations, and graceful shutdown reports cache hits, uploads and CPU misses.
 
+## GGUF results on 4 GiB and 8 GiB GPUs
+
+Tests used the NVIDIA T400 (4 GiB) with CUDA in WSL2 on NVIDIA driver 596.21 and the AMD Radeon Pro WX 5100 (8 GiB) with Vulkan on Windows driver 30.0.13018.2. Other workloads shared both cards. The launcher saw 1,532–1,710 MiB available on the T400 in the adaptive runs and used a 5,200 MiB budget on the WX 5100. The context column is the server's reported `n_ctx_slot`. Each timed run used the same 34-token arithmetic prompt and returned `391`. GPU buffers include the model, expert cache, context state and compute buffers reported by the server.
+
+| GPU | GGUF checkpoint | Context | Placement | Expert cache (MiB) | GPU buffers (MiB) | Prompt (tok/s) | Generation (tok/s) |
+|---|---|---:|---|---:|---:|---:|---:|
+| T400 | `IQ3_M-Mixed-BF16Out` | 32,768 | Auto, streamed experts | 640 | 1,359.2 | 0.82 | 1.89 |
+| T400 | `Q4_K_M-BF16Out` | 2,048 | Streamed experts | 768 | 1,149.1 | 0.55 | 1.31 |
+| T400 | `Q4_K_M-BF16Out` | 32,768 | Forced streaming | 320 | 1,040.1 | 0.63 | 1.36 |
+| WX 5100 | `IQ3_M-Mixed-BF16Out` | 32,768 | Auto, GPU-resident | 0 | 4,531.8 | 16.44 | 5.40 |
+| WX 5100 | `Q4_K_M-BF16Out` | 2,048 | GPU-resident experts, CPU output head | 0 | 4,485.8 | 13.11 | 2.97 |
+| WX 5100 | `Q4_K_M-BF16Out` | 32,768 | GPU-resident experts, CPU output head | 0 | 4,823.5 | 16.32 | 5.04 |
+| WX 5100 | `Q4_K_M-BF16Out` | 32,768 | Forced streaming | 320 | 1,039.9 | 1.70 | 1.59 |
+
+On the T400, IQ3 still needed streaming. Its 32K run logged 4,865 expert cache hits and 3,378 uploads, with zero misses computed on the CPU. Model listing, short completion, streaming and tool calling passed in a separate T400 Q4 run at 2K with a 320 MiB cache. IQ3 at 32K was checked with short inference.
+
+On the WX 5100, IQ3 fit fully on the GPU at 32K. Fully resident Q4 exceeded the available budget. Moving only the output head to the CPU kept every Q4 expert on the GPU at both contexts. In the forced Q4 streaming run at 32K, the runtime uploaded 7,762 MiB of expert weights with zero CPU expert computations. That run was substantially slower than keeping the Q4 experts resident. The test recorded transfers and did not isolate SSD reads. Model listing, short completion, streaming and tool calling passed on AMD with resident Q4 experts at 2K and fully resident IQ3 at 32K.
+
+The 32K IQ3 run on the WX 5100 peaked at 7,575 MiB of device-wide dedicated memory, including the other workloads. A peak sample is unavailable for the T400 IQ3 run. For the 32K Q4 runs with the 320 MiB cache, sampled device-wide peaks were 3,444 MiB on the T400 and 4,074 MiB on the WX 5100. The server's peak resident host memory was 3,633 MiB and 3,328 MiB, respectively. CPU peaks were 72% and 461% on a scale where 100% is one logical core. CPU and host memory samples are unavailable for the adaptive runs. The 32K tests allocated that context and ran short prompts.
+
 ## Earlier measurements with the original Q4_K_M
 
 With the original FP32-output checkpoint and a 2,048-token context on an Apple M4 Max, the 384 MiB cache profile allocated **770.3 MiB** of GGML device buffers. A warm run processed an 18-token prompt at 29.8 tokens/s and generated 48 tokens at **22.5 tokens/s**. The weights had already been read into the host page cache. SSD latency, available RAM, PCIe bandwidth and GPU kernels will affect speed on a discrete card.
 
 With the original checkpoint, a 96 MiB expert cache, 1,024-token context and an 800 MiB configured budget, GGML allocated **466.0 MiB** on Metal. This profile processed a 1,000-token prompt in 70.5 seconds and correctly completed the arithmetic question at its end.
 
-With that original checkpoint, across the API and parity checks the router recorded 145,224 expert selections. The cache uploaded 57,872 misses and computed zero misses on CPU. On three six-token continuations, every greedy token and tested log probability matched the same checkpoint with GPU-resident experts. Streamed chat, a structured function call, and a request through the OpenAI Python SDK also passed. Hardware testing used Metal on unified memory. The CUDA path and physical 1.5 GB cards still need hardware validation.
+With that original checkpoint, across the API and parity checks the router recorded 145,224 expert selections. The cache uploaded 57,872 misses and computed zero misses on CPU. On three six-token continuations, every greedy token and tested log probability matched the same checkpoint with GPU-resident experts. Streamed chat, a structured function call, and a request through the OpenAI Python SDK also passed. These earlier measurements used Metal on unified memory.
 
 ## Verify a deployment
 
