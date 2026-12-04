@@ -1,118 +1,301 @@
 #!/usr/bin/env python3
-"""Build, download, and serve WebBrain-LingLoop using a file-backed GPU expert cache."""
+"""Build, download and run WebBrain-LingLoop on a single GPU."""
 
 import argparse
-import fcntl
 import hashlib
 import os
-import platform
+import re
+import signal
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.file_lock import file_lock
+from scripts.placement import PlanError, RESERVE_MIB, available_mib, measure, preferred_quant, select_device
+
 ROOT = Path(__file__).resolve().parent
-BINARY = ROOT / "build/bin/llama-server"
-MODEL_FILE = "WebBrain-LingLoop-8B-A1.3B-Q4_K_M-BF16Out.gguf"
+BINARY = ROOT / "build/bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
+MODEL_DIR = ROOT / "models"
 MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-GGUF"
 MODEL_REV = "d56d5d57ec98373a7db75a6a72f490e24c38e688"
-MODEL_BYTES = 5133093984
-MODEL_SHA = "d3a42b485764e2631a20e3ba780a453877da44cb3c412849d33ca200b740ecee"
+BF16_OUTPUT_MIB = 461  # 460.5 MiB for both published checkpoints, rounded up for alignment
+ALLOCATION_ERROR = re.compile(
+    r"out[\s_]*of[\s_]*(?:(?:device|host)[\s_]*)?memory|(?:could not|failed to) allocat|"
+    r"allocat\w*(?: of size [^\r\n]+)? failed|GPU budget exceeded",
+    re.IGNORECASE,
+)
 
 
-def verify_model(path):
-    if path.stat().st_size != MODEL_BYTES:
+@dataclass(frozen=True)
+class Checkpoint:
+    filename: str
+    size: int
+    sha256: str
+
+
+MODELS = {
+    "q4": Checkpoint("WebBrain-LingLoop-8B-A1.3B-Q4_K_M-BF16Out.gguf", 5133093984,
+                     "d3a42b485764e2631a20e3ba780a453877da44cb3c412849d33ca200b740ecee"),
+    "iq3": Checkpoint("WebBrain-LingLoop-8B-A1.3B-IQ3_M-Mixed-BF16Out.gguf", 4344302912,
+                      "85871ec04c03be0769949d66de9b24dbc3f3b880042893c832567782d4b2c16f"),
+}
+MODELS_BY_FILENAME = {checkpoint.filename: checkpoint for checkpoint in MODELS.values()}
+
+
+def verify_model(path, checkpoint):
+    if path.stat().st_size != checkpoint.size:
         raise ValueError(f"Unexpected file size in {path}")
     digest = hashlib.sha256()
     with path.open("rb") as data:
         for chunk in iter(lambda: data.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
-    if digest.hexdigest() != MODEL_SHA:
+    if digest.hexdigest() != checkpoint.sha256:
         raise ValueError(f"SHA-256 mismatch in {path}. Move the damaged download aside and retry.")
 
 
-def download(directory):
-    target = directory / MODEL_FILE
-    if target.exists():
-        verify_model(target)
+def download(directory, checkpoint):
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / checkpoint.filename
+    # Windows byte-range locks and WSL flock do not coordinate on shared NTFS.
+    # Keep their partial files separate and publish only complete verified files.
+    qualifier = ".windows" if os.name == "nt" else ""
+    with file_lock(directory / ("." + checkpoint.filename + qualifier + ".lock")):
+        if target.exists():
+            verify_model(target, checkpoint)
+        else:
+            partial = target.with_suffix(f".gguf{qualifier}.part")
+            if not partial.exists() or partial.stat().st_size < checkpoint.size:
+                subprocess.run(["curl", "--fail", "--location", "--retry", "3", "--continue-at", "-",
+                                "--output", str(partial),
+                                f"https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REV}/{checkpoint.filename}"],
+                               check=True)
+            verify_model(partial, checkpoint)
+            try:
+                partial.replace(target)
+            except PermissionError:
+                if not target.is_file():
+                    raise
+                verify_model(target, checkpoint)
+                partial.unlink()
+    print(f"Verified {target.resolve()}", flush=True)
+    return target
+
+
+def launch_args(args, device, model, placement, cache=0):
+    microbatch = args.ubatch_size or (1 if placement == "stream" and cache < 192 else 4)
+    cmd = [str(args.binary), "--model", str(model), "--alias", args.alias, "--host", args.host,
+           "--port", str(args.port), "--device", device.name, "--split-mode", "none", "--gpu-layers", "all",
+           "--no-repack", "--no-op-offload", "--load-mode", "mmap", "--ctx-size", str(args.ctx_size),
+           "--parallel", "1", "--batch-size", "16", "--ubatch-size", str(microbatch), "--fit", "off",
+           "--no-warmup", "--cache-ram", "0", "--no-cache-idle-slots", "--ctx-checkpoints", "0"]
+    env = os.environ.copy()
+    for name in ("LLAMA_SERVER_ROUTER_PORT", "LLAMA_SERVER_CHILD_ROLE", "LINGLOOP_STRICT_EXPERTS"):
+        env.pop(name, None)
+    overrides = []
+    if placement != "stream":
+        overrides.append(rf"^token_embd\.weight$={device.name}")
+    if placement != "resident":
+        overrides.append(r"^output\.weight$=CPU")
+    cmd.extend(["--override-tensor", ",".join(overrides)])
+    if placement == "stream":
+        cmd.extend(["--cpu-moe", "--moe-cache-mib", str(cache), "--moe-cache-cpu-share", "0"])
+        env["LINGLOOP_STRICT_EXPERTS"] = "1"
+        if device.name.startswith("CUDA"):
+            env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+    if args.verbose:
+        cmd.extend(["--verbosity", "4"])
+    if args.threads is not None:
+        cmd.extend(["--threads", str(args.threads)])
+    return cmd, env
+
+
+def budget_for(args, device, native_free):
+    budget = min(available_mib(device), native_free)
+    return min(budget, args.vram_mib) if args.vram_mib is not None else budget
+
+
+def server_plans(args, device):
+    if args.model:
+        models = [args.model.expanduser().resolve()]
+        if not models[0].is_file():
+            raise ValueError(f"Model not found: {models[0]}")
     else:
-        partial = target.with_suffix(".gguf.part")
-        if not partial.exists() or partial.stat().st_size < MODEL_BYTES:
-            subprocess.run(["curl", "--fail", "--location", "--retry", "3", "--continue-at", "-",
-                            "--output", str(partial),
-                            f"https://huggingface.co/{MODEL_REPO}/resolve/{MODEL_REV}/{MODEL_FILE}"], check=True)
-        verify_model(partial)
-        partial.replace(target)
-    print(f"Verified {target.resolve()}")
+        quant = preferred_quant(device) if args.quant == "auto" else args.quant
+        quants = [quant]
+        if args.quant == "auto" and quant == "q4":
+            quants.append("iq3")
+        models = [args.model_dir / MODELS[choice].filename for choice in quants]
+        if args.offline:
+            models = [path for path in models if path.is_file()]
+        if not models:
+            raise ValueError(f"No local checkpoint for {quant}. Run lingloop download --quant {quant}, "
+                             "choose an installed quantization, or omit --offline.")
+
+    def ensure_model(path):
+        if not path.is_file():
+            download(path.parent, MODELS_BY_FILENAME[path.name])
+
+    def probe(model, placement, cache=0):
+        cmd, env = launch_args(args, device, model, placement, cache)
+        host_weight_limit = None
+        if placement == "resident":
+            host_weight_limit = 0
+        elif placement == "resident-experts":
+            host_weight_limit = BF16_OUTPUT_MIB
+        try:
+            required, native_free = measure(cmd, env, device, host_weight_limit)
+        except PlanError as exc:
+            print(f"LingLoop skipped {model.name} {placement}: {exc}", file=sys.stderr, flush=True)
+            return None, None
+        budget = budget_for(args, device, native_free)
+        if required > budget:
+            print(f"LingLoop skipped {model.name} {placement} ({cache} MiB cache): "
+                  f"needs {required} MiB including reserve, {budget} MiB available", file=sys.stderr, flush=True)
+            return None, None
+        return (cmd + ["--lingloop-vram-mib", str(budget)], env, model, placement, cache, required, budget), budget - required
+
+    if args.placement != "stream":
+        placements = ("resident", "resident-experts") if args.placement == "auto" else ("resident",)
+        for placement in placements:
+            for model in models:
+                if placement == "resident-experts" and model.name not in MODELS_BY_FILENAME:
+                    continue
+                ensure_model(model)
+                plan, _ = probe(model, placement)
+                if plan:
+                    yield plan
+    if args.placement != "resident":
+        # For a constrained card prefer the smaller checkpoint. Explicit
+        # streaming on a large GPU still uses its preferred checkpoint.
+        model = models[-1] if args.placement == "auto" else models[0]
+        ensure_model(model)
+        if args.expert_cache_mib is not None:
+            caches = (args.expert_cache_mib,)
+        else:
+            caches = (320, 192, 128, 96, 64, 48, 32)
+        for cache in caches:
+            plan, headroom = probe(model, "stream", cache)
+            if plan and cache == 320 and args.expert_cache_mib is None and not device.unified:
+                larger_cache = min(3072, (cache + headroom - 64) // 64 * 64)
+                if larger_cache > cache:
+                    larger_plan, _ = probe(model, "stream", larger_cache)
+                    if larger_plan:
+                        yield larger_plan
+            if plan:
+                yield plan
+
+
+def run_server(cmd, env):
+    """Retry the next plan only after a memory failure during startup."""
+    def interrupt(_signal, _frame):
+        raise KeyboardInterrupt
+
+    with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as server:
+        listening = allocation_error = False
+        if os.name == "nt":
+            handled_signal, handler = signal.SIGBREAK, interrupt
+        else:
+            handled_signal, handler = signal.SIGTERM, lambda _sig, _frame: server.terminate()
+        previous_handler = signal.signal(handled_signal, handler)
+        try:
+            for line in server.stdout:
+                print(line, end="", flush=True)
+                if "listening on http" in line:
+                    listening = True
+                if not listening and ALLOCATION_ERROR.search(line):
+                    allocation_error = True
+            status = server.wait()
+        except KeyboardInterrupt:
+            # The server shares the console and normally receives Ctrl+C too.
+            try:
+                tail, _ = server.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.terminate()
+                tail, _ = server.communicate()
+            if tail:
+                print(tail, end="", flush=True)
+            return 130, False
+        finally:
+            signal.signal(handled_signal, previous_handler)
+    return status, bool(status and not listening and allocation_error)
+
+
+def add_model_options(parser):
+    parser.add_argument("--quant", choices=["auto", *MODELS], default="auto")
+    parser.add_argument("--model-dir", type=Path, default=MODEL_DIR)
+    parser.add_argument("--device", help="GPU from lingloop devices (default: most available memory)")
+    parser.add_argument("--binary", type=Path, default=BINARY, help="path to the built llama-server")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    # Forward build options so the native build also works as a standalone script.
-    sub.add_parser("build", help="compile the CUDA or Metal server", add_help=False)
+    sub.add_parser("build", help="compile the CUDA, Metal or Vulkan server", add_help=False)
     if sys.argv[1:2] == ["build"]:
-        os.execv(sys.executable, [sys.executable, str(ROOT / "scripts/build.py"), *sys.argv[2:]])
-    fetch = sub.add_parser("download", help="fetch and verify the Q4_K_M GGUF")
-    fetch.add_argument("--model-dir", type=Path, default=ROOT / "models")
-    sub.add_parser("devices", help="list native compute devices")
+        return subprocess.call([sys.executable, str(ROOT / "scripts/build.py"), *sys.argv[2:]])
+    fetch = sub.add_parser("download", help="fetch and verify a published GGUF")
+    add_model_options(fetch)
+    devices = sub.add_parser("devices", help="list native compute devices")
+    devices.add_argument("--binary", type=Path, default=BINARY)
     serve = sub.add_parser("serve", help="start the single-GPU OpenAI-compatible server")
-    serve.add_argument("-m", "--model", type=Path, default=ROOT / "models" / MODEL_FILE)
+    add_model_options(serve)
+    serve.add_argument("-m", "--model", type=Path, help="use an existing GGUF instead of choosing a quantization")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
     serve.add_argument("--alias", default="lingloop")
-    serve.add_argument("--device", default="MTL0" if platform.system() == "Darwin" else "CUDA0")
-    serve.add_argument("--ctx-size", "--n_ctx_slot", type=int, default=None, help="tokens shared by input and output (default 32768)")
+    serve.add_argument("--ctx-size", "--n_ctx_slot", type=int, help="tokens shared by input and output (default 32768)")
     serve.add_argument("--experiment", action="store_true", help="use a 2048-token context for quick tests")
-    serve.add_argument("--expert-cache-mib", type=int, default=320)
-    serve.add_argument("--ubatch-size", type=int, choices=[1, 2, 4, 8], default=None,
-                       help="prompt tokens processed together (default 4, or 1 for caches below 192 MiB)")
+    serve.add_argument("--placement", choices=["auto", "resident", "stream"], help="weight placement (default: auto)")
+    serve.add_argument("--expert-cache-mib", type=int, help="set an explicit streaming expert cache size")
+    serve.add_argument("--ubatch-size", type=int, choices=[1, 2, 4, 8], help="prompt tokens per GPU graph")
     serve.add_argument("--verbose", action="store_true", help="show backend allocations and cache statistics")
-    serve.add_argument("--vram-mib", type=int, default=1400,
-                       help="GPU budget including 256 MiB of runtime headroom (default 1400)")
-    serve.add_argument("--threads", type=int, help="host threads for the output head and CPU operations")
+    serve.add_argument("--vram-mib", type=int, help="cap the detected GPU budget, including a 256 MiB reserve")
+    serve.add_argument("--threads", type=int, help="host inference threads")
+    serve.add_argument("--plan-only", action="store_true", help="show the chosen plan without starting the server")
+    serve.add_argument("--offline", action="store_true", help="use only existing model files")
     args = parser.parse_args()
+    args.binary = args.binary.expanduser().resolve()
     if args.command == "download":
-        directory = args.model_dir.expanduser()
-        directory.mkdir(parents=True, exist_ok=True)
-        with (directory / ("." + MODEL_FILE + ".lock")).open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            download(directory)
-        return
-    if not BINARY.exists():
-        parser.error("build the native executable first with ./lingloop build")
+        quant = args.quant
+        if quant == "auto":
+            if args.device and not args.binary.is_file():
+                parser.error("build the native executable first, or pass --quant to download a specific model")
+            quant = preferred_quant(select_device(args.binary, args.device)) if args.binary.is_file() else "q4"
+        download(args.model_dir.expanduser(), MODELS[quant])
+        return 0
+    if not args.binary.is_file():
+        parser.error("build the native executable first with lingloop build")
     if args.command == "devices":
-        os.execv(BINARY, [str(BINARY), "--list-devices"])
+        return subprocess.call([str(args.binary), "--list-devices"])
+    if args.model and args.quant != "auto":
+        parser.error("use either --model or --quant")
+    if args.expert_cache_mib is not None and (args.expert_cache_mib < 1 or args.placement == "resident"):
+        parser.error("--expert-cache-mib must be positive and requires auto or stream placement")
     if args.ctx_size is None:
         args.ctx_size = 2048 if args.experiment else 32768
-    model = args.model.expanduser().resolve()
-    if not model.is_file():
-        parser.error(f"missing {model}. Run ./lingloop download or pass --model PATH")
-    if not args.device or args.device.lower() == "none" or "," in args.device:
-        parser.error("--device must name one GPU from ./lingloop devices")
-    if not 0 < args.port <= 65535 or args.ctx_size < 32 or args.vram_mib <= 256 or args.expert_cache_mib < 1:
-        parser.error("require port 1..65535, at least 32 context tokens, a positive cache, and a budget above 256 MiB")
-    microbatch = args.ubatch_size or (4 if args.expert_cache_mib >= 192 else 1)
-    cmd = [str(BINARY), "--model", str(model), "--alias", args.alias, "--host", args.host,
-           "--port", str(args.port), "--device", args.device, "--split-mode", "none", "--gpu-layers", "99",
-           "--override-tensor", r"^output\.weight$=CPU", "--cpu-moe", "--no-repack", "--no-op-offload",
-           "--load-mode", "mmap", "--moe-cache-mib", str(args.expert_cache_mib), "--moe-cache-cpu-share", "0",
-           "--lingloop-vram-mib", str(args.vram_mib), "--ctx-size", str(args.ctx_size), "--parallel", "1",
-           "--batch-size", "16", "--ubatch-size", str(microbatch), "--fit", "off", "--no-warmup", "--cache-ram", "0",
-           "--no-cache-idle-slots", "--ctx-checkpoints", "0"]
-    if args.verbose:
-        cmd.extend(["--verbosity", "4"])
-    if args.threads is not None:
-        if args.threads < 1:
-            parser.error("--threads must be positive")
-        cmd.extend(["--threads", str(args.threads)])
-    env = dict(os.environ, LINGLOOP_STRICT_EXPERTS="1")
-    if args.device.startswith("CUDA"):
-        env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
-    os.execve(BINARY, cmd, env)
+    if not 0 < args.port <= 65535 or args.ctx_size < 32 or (args.vram_mib is not None and args.vram_mib <= RESERVE_MIB):
+        parser.error("require port 1..65535, at least 32 context tokens, and a budget above 256 MiB")
+    if args.threads is not None and args.threads < 1:
+        parser.error("--threads must be positive")
+    args.placement = args.placement or ("stream" if args.expert_cache_mib is not None else "auto")
+    args.model_dir = args.model_dir.expanduser().resolve()
+    device = select_device(args.binary, args.device)
+    for cmd, env, model, placement, cache, required, budget in server_plans(args, device):
+        print(f"LingLoop selected {model.name} on {device.name} ({device.description}): {placement}, "
+              f"context {args.ctx_size}, cache {cache} MiB, {required}/{budget} MiB including reserve", flush=True)
+        if args.plan_only:
+            return 0
+        status, retry = run_server(cmd, env)
+        if not retry:
+            return status
+        print("LingLoop startup hit a GPU allocation failure. Trying the next fitting plan.", file=sys.stderr, flush=True)
+    raise ValueError(f"No usable placement for {device.name}. Reduce --ctx-size or try --quant iq3.")
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(main())
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))
