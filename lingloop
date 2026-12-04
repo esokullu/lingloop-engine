@@ -12,11 +12,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BINARY = ROOT / "build/bin/llama-server"
-MODEL_FILE = "WebBrain-LingLoop-8B-A1.3B-Q4_K_M.gguf"
+MODEL_FILE = "WebBrain-LingLoop-8B-A1.3B-Q4_K_M-BF16Out.gguf"
 MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-GGUF"
-MODEL_REV = "3783a00f28d61b0130b40546727e1e60214ae988"
-MODEL_BYTES = 5615963232
-MODEL_SHA = "787d1f1f966efbc893e46bfc809a68b821ff9c77a4ebbf24acac62f82fc363ad"
+MODEL_REV = "d56d5d57ec98373a7db75a6a72f490e24c38e688"
+MODEL_BYTES = 5133093984
+MODEL_SHA = "d3a42b485764e2631a20e3ba780a453877da44cb3c412849d33ca200b740ecee"
 
 
 def verify_model(path):
@@ -61,8 +61,9 @@ def main():
     serve.add_argument("--port", type=int, default=8080)
     serve.add_argument("--alias", default="lingloop")
     serve.add_argument("--device", default="MTL0" if platform.system() == "Darwin" else "CUDA0")
-    serve.add_argument("--ctx-size", type=int, default=2048, help="tokens shared by input and output")
-    serve.add_argument("--expert-cache-mib", type=int, default=384)
+    serve.add_argument("--ctx-size", "--n_ctx_slot", type=int, default=None, help="tokens shared by input and output (default 32768)")
+    serve.add_argument("--experiment", action="store_true", help="use a 2048-token context for quick tests")
+    serve.add_argument("--expert-cache-mib", type=int, default=320)
     serve.add_argument("--ubatch-size", type=int, choices=[1, 2, 4, 8], default=None,
                        help="prompt tokens processed together (default 4, or 1 for caches below 192 MiB)")
     serve.add_argument("--verbose", action="store_true", help="show backend allocations and cache statistics")
@@ -81,6 +82,8 @@ def main():
         parser.error("build the native executable first with ./lingloop build")
     if args.command == "devices":
         os.execv(BINARY, [str(BINARY), "--list-devices"])
+    if args.ctx_size is None:
+        args.ctx_size = 2048 if args.experiment else 32768
     model = args.model.expanduser().resolve()
     if not model.is_file():
         parser.error(f"missing {model}. Run ./lingloop download or pass --model PATH")
