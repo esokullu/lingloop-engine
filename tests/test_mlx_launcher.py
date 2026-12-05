@@ -62,9 +62,11 @@ class MLXLauncherTests(unittest.TestCase):
         fake_utils = types.ModuleType("mlx_lm.utils")
         fake_utils.load_model = Mock(return_value=("model", {"eos_token_id": [1, 2]}))
         fake_utils.load_tokenizer = Mock(return_value="tokenizer")
-        with patch.dict(sys.modules, {"mlx_lm.utils": fake_utils}):
+        fake_kda = types.SimpleNamespace(optimize_kda=Mock())
+        with patch.dict(sys.modules, {"mlx_lm.utils": fake_utils, "scripts.mlx_model.kda": fake_kda}):
             path = Path("lingloop-mlx")
             self.assertEqual(mlx_server.load_lingloop(path), ("model", "tokenizer", {"eos_token_id": [1, 2]}))
+            fake_kda.optimize_kda.assert_called_once_with("model")
             fake_utils.load_model.assert_called_once_with(
                 path, model_config={"model_file": None}, get_model_classes=mlx_server.trusted_model_classes,
                 trust_remote_code=False,

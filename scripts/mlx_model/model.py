@@ -16,6 +16,9 @@ from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.cache import ArraysCache, KVCache
 
 
+_READER_MESSAGE_GROUP_BYTES = 16 * 1024**2
+
+
 @dataclass
 class ModelArgs(bailing_moe_v3.ModelArgs):
     loop_core_start: int = 4
@@ -68,13 +71,32 @@ class LoopAdapter(nn.Module):
         self.mlp_readers = [DepthAttentionReader(hidden_size) for _ in range(num_layers)]
         self.mlp_gates = [CrossPassGate(hidden_size, rank) for _ in range(num_layers)]
 
-    def run_layer(self, index, layer, hidden, previous_states, mask, cache):
+    def read_messages(self, previous_states):
+        # All readers see the same previous pass. Keep the original query parameters
+        # so checkpoints and subsequent weight updates use the same names and layout.
+        pairs = zip(self.attn_readers, self.mlp_readers)
+        queries = mx.stack([reader.q for pair in pairs for reader in pair])
+        states = previous_states.astype(mx.float32)
+        scores = (_rms_norm_fp32(states) @ queries.T).swapaxes(-1, -2)
+        weights = mx.softmax(scores * self.attn_readers[0].scale, axis=-1)
+
+        # A decode step fits all messages in one matmul. For long prefill, produce
+        # them in layer order, targeting at most 16 MiB of FP32 output per matmul.
+        batch, length, _, hidden_size = states.shape
+        bytes_per_layer = max(1, batch * length * hidden_size * 2 * 4)
+        layers_per_group = max(1, _READER_MESSAGE_GROUP_BYTES // bytes_per_layer)
+        for start in range(0, len(self.attn_readers), layers_per_group):
+            end = min(start + layers_per_group, len(self.attn_readers))
+            messages = weights[..., 2 * start : 2 * end, :] @ states
+            for offset in range(0, 2 * (end - start), 2):
+                yield messages[..., offset, :], messages[..., offset + 1, :]
+
+    def run_layer(self, index, layer, hidden, messages, mask, cache):
         # Each gate changes the sublayer input. The residual retains the ungated hidden state.
-        message = self.attn_readers[index](previous_states, hidden.dtype)
-        inputs = self.attn_gates[index](hidden, message)
+        attn_message, mlp_message = messages
+        inputs = self.attn_gates[index](hidden, attn_message.astype(hidden.dtype))
         hidden = hidden + layer.attention(layer.input_layernorm(inputs), mask, cache)
-        message = self.mlp_readers[index](previous_states, hidden.dtype)
-        inputs = self.mlp_gates[index](hidden, message)
+        inputs = self.mlp_gates[index](hidden, mlp_message.astype(hidden.dtype))
         return hidden + layer.mlp(layer.post_attention_layernorm(inputs))
 
 
@@ -130,7 +152,7 @@ class Model(bailing_moe_v3.Model):
             hidden = layer(hidden, mask, cache[index])
         prelude = hidden
 
-        previous_states = None
+        messages = None
         for pass_index in range(self.args.loop_num_passes):
             hidden = prelude
             states = []
@@ -141,11 +163,11 @@ class Model(bailing_moe_v3.Model):
                     hidden = layer(hidden, mask, cache[index])
                 else:
                     slot = len(physical) + (pass_index - 1) * len(self._core_layers) + core_index
-                    hidden = self.loop_adapter.run_layer(core_index, layer, hidden, previous_states, mask, cache[slot])
+                    hidden = self.loop_adapter.run_layer(core_index, layer, hidden, next(messages), mask, cache[slot])
                 if pass_index + 1 < self.args.loop_num_passes:
                     states.append(hidden)
             if states:
-                previous_states = mx.stack(states, axis=-2)
+                messages = self.loop_adapter.read_messages(mx.stack(states, axis=-2))
 
         for index in range(self._core_layers.stop, len(physical)):
             layer = physical[index]

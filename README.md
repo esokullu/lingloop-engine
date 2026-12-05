@@ -18,6 +18,8 @@ python -m pip install -r requirements-mlx.txt
 
 The default [MLX checkpoint](https://huggingface.co/webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit) uses affine 4-bit quantization with group size 64 and keeps selected tensors at higher precision. The launcher uses the bundled loop-aware model class and does not execute Python from a downloaded checkpoint. Use `--mlx-model /path/to/checkpoint` for a local copy or `--offline` to serve only local files. Start with `--experiment` for a 2,048-token context. Omit it to use the default 32,768-token context.
 
+The MLX decoder batches the 32 depth readers that attend to the same first-pass states. At startup, the server also combines compatible KDA projections and their three depthwise convolutions in memory. Both optimizations work with the existing MLX checkpoint. [KDA fusion in Rapid-MLX](https://github.com/raullenchai/Rapid-MLX/blob/ca61b2062e5d91020393de3df033396b65118d51/rapid_mlx/models/bailing_hybrid.py#L249-L264)
+
 To use GGUF on a Mac, build the Metal server and explicitly select it with `./lingloop serve --backend gguf`. In automatic mode an MLX startup failure can fall back to an existing GGUF build. An explicit `--backend mlx` reports the failure directly.
 
 ### GGUF (CUDA, Metal or Vulkan)
