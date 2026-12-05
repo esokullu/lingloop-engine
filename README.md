@@ -18,6 +18,8 @@ python -m pip install -r requirements-mlx.txt
 
 The default [MLX checkpoint](https://huggingface.co/webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit) uses affine 4-bit quantization with group size 64 and keeps selected tensors at higher precision. The launcher uses the bundled loop-aware model class and does not execute Python from a downloaded checkpoint. Use `--mlx-model /path/to/checkpoint` for a local copy or `--offline` to serve only local files. Start with `--experiment` for a 2,048-token context. Omit it to use the default 32,768-token context.
 
+The MLX decoder batches the 32 depth readers that attend to the same first-pass states. At startup, the server also combines compatible KDA projections and their three depthwise convolutions in memory. Both optimizations work with the existing MLX checkpoint. [KDA fusion in Rapid-MLX](https://github.com/raullenchai/Rapid-MLX/blob/ca61b2062e5d91020393de3df033396b65118d51/rapid_mlx/models/bailing_hybrid.py#L249-L264)
+
 To use GGUF on a Mac, build the Metal server and explicitly select it with `./lingloop serve --backend gguf`. In automatic mode an MLX startup failure can fall back to an existing GGUF build. An explicit `--backend mlx` reports the failure directly.
 
 ### GGUF (CUDA, Metal or Vulkan)
@@ -60,6 +62,23 @@ The model has 23 physical MoE layers with 128 experts each and selects eight per
 ```
 
 `--expert-cache-mib` selects streaming unless `--placement auto` is explicit. `--ubatch-size` sets the maximum prompt tokens per GPU graph. Caches below 192 MiB default to a one-token microbatch. The runtime rejects cache sizes or GPU kernels that cannot serve all routed projections. With `--verbose`, startup reports cache slots and allocations, and graceful shutdown reports cache hits, uploads and CPU misses.
+
+## MLX performance on Apple M4 Max
+
+On an M4 Max with 64 GiB of unified memory, batching the readers and fusing the KDA layers together increased cached generation from **72.3 to 80.9 tokens/s** (about 12%). The benchmark ran the 4-bit model directly on the GPU with MLX 0.32.5 and macOS 26.0.1. Each row is the median of three warm runs in a fresh process, using the same 19-token prompt and 64 cached decode steps. Timings exclude model loading and HTTP serving. [Checkpoint at the tested revision](https://huggingface.co/webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit/tree/477ac2d0f72876090c4204008510676ab39d53c4)
+
+| Variant (in test order) | Prompt (tok/s) | Cached generation (tok/s) |
+|---|---:|---:|
+| Baseline, round 1 | 573.4 | 72.3 |
+| Batched readers, round 1 | 584.1 | 78.4 |
+| Batched readers, round 2 | 589.4 | 78.5 |
+| Baseline, round 2 | 570.7 | 71.6 |
+| KDA fusion only | 576.2 | 75.0 |
+| Batched readers and KDA fusion | 590.7 | 80.9 |
+
+With KDA fusion off, batched readers improved generation by 8–10% in both test orders and reduced peak MLX memory from 5,485 to 5,307 MiB. The recommended GPU working set was 51.6 GiB. Swap usage stayed flat across all six blocks.
+
+Each optimization on its own preserved the baseline's greedy choice at all 16 sampled positions across four prompts. Together they matched 15 of 16. At the differing position, the baseline favored a newline over `The` by 0.8125 logit units. KDA fusion alone tied the two tokens, and the combined version favored `The` by 0.125. All six runs produced the same 65-token greedy continuation on the separate timing prompt.
 
 ## GGUF results on 4 GiB and 8 GiB GPUs
 
