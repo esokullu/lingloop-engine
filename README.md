@@ -80,6 +80,21 @@ With KDA fusion off, batched readers improved generation by 8–10% in both test
 
 Each optimization on its own preserved the baseline's greedy choice at all 16 sampled positions across four prompts. Together they matched 15 of 16. At the differing position, the baseline favored a newline over `The` by 0.8125 logit units. KDA fusion alone tied the two tokens, and the combined version favored `The` by 0.125. All six runs produced the same 65-token greedy continuation on the separate timing prompt.
 
+### Streaming chat API on Apple M4 Max
+
+The same M4 Max served the 4-bit checkpoint over the local OpenAI-compatible `/v1/chat/completions` endpoint with a 2,048-token context. Compared with the baseline (`46c559a`), the optimized server (`419ff59`) delivered the first visible text **7.3 ms earlier** on the short prompt and **95.0 ms earlier** on the long prompt (median reductions of 8.1% and 18.1%). After the first text arrived, median streaming throughput increased by **11.0%** and **10.3%**, respectively.
+
+| Prompt tokens (including template) | Version | Median time to first text (ms) | p95 time to first text (ms) | Median stream rate (tok/s) | Median time to finish (ms) |
+|---:|---|---:|---:|---:|---:|
+| 49 | Baseline | 89.5 | 91.8 | 71.78 | 1,859.5 |
+| 49 | Optimized | 82.3 | 83.9 | 79.69 | 1,675.6 |
+| 1,011 | Baseline | 526.0 | 564.9 | 70.72 | 2,328.0 |
+| 1,011 | Optimized | 431.0 | 455.8 | 78.03 | 2,070.9 |
+
+Four fresh server processes ran on AC power in baseline → optimized → optimized → baseline order. After one warm-up per process, the client alternated short and long requests sequentially. Each table row summarizes 20 requests (nearest-rank p95). All 80 timed requests reached `[DONE]`, reported zero cached prompt tokens and returned the same 128-token text for each workload across versions. Both test orders showed earlier first text and faster streaming.
+
+The client measured time to first text from request send to the first nonempty SSE content delta, and time to finish through `[DONE]`. It estimated the stream rate by dividing the reported completion token count minus one by the elapsed time between the first and last nonempty content deltas.
+
 ## GGUF results on 4 GiB and 8 GiB GPUs
 
 Tests used the NVIDIA T400 (4 GiB) with CUDA in WSL2 on NVIDIA driver 596.21 and the AMD Radeon Pro WX 5100 (8 GiB) with Vulkan on Windows driver 30.0.13018.2. Other workloads shared both cards. The launcher saw 1,532–1,710 MiB available on the T400 in the adaptive runs and used a 5,200 MiB budget on the WX 5100. The context column is the server's reported `n_ctx_slot`. Each timed run used the same 34-token arithmetic prompt and returned `391`. GPU buffers include the model, expert cache, context state and compute buffers reported by the server.
