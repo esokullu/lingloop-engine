@@ -63,6 +63,23 @@ The model has 23 physical MoE layers with 128 experts each and selects eight per
 
 `--expert-cache-mib` selects streaming unless `--placement auto` is explicit. `--ubatch-size` sets the maximum prompt tokens per GPU graph. Caches below 192 MiB default to a one-token microbatch. The runtime rejects cache sizes or GPU kernels that cannot serve all routed projections. With `--verbose`, startup reports cache slots and allocations, and graceful shutdown reports cache hits, uploads and CPU misses.
 
+## MLX performance on Apple M4 Max
+
+On an M4 Max with 64 GiB of unified memory, batching the readers and fusing the KDA layers together increased cached generation from **72.3 to 80.9 tokens/s** (about 12%). The benchmark ran the 4-bit model directly on the GPU with MLX 0.32.5 and macOS 26.0.1. Each row is the median of three warm runs in a fresh process, using the same 19-token prompt and 64 cached decode steps. Timings exclude model loading and HTTP serving. [Checkpoint at the tested revision](https://huggingface.co/webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit/tree/477ac2d0f72876090c4204008510676ab39d53c4)
+
+| Variant (in test order) | Prompt (tok/s) | Cached generation (tok/s) |
+|---|---:|---:|
+| Baseline, round 1 | 573.4 | 72.3 |
+| Batched readers, round 1 | 584.1 | 78.4 |
+| Batched readers, round 2 | 589.4 | 78.5 |
+| Baseline, round 2 | 570.7 | 71.6 |
+| KDA fusion only | 576.2 | 75.0 |
+| Batched readers and KDA fusion | 590.7 | 80.9 |
+
+With KDA fusion off, batched readers improved generation by 8–10% in both test orders and reduced peak MLX memory from 5,485 to 5,307 MiB. The recommended GPU working set was 51.6 GiB. Swap usage stayed flat across all six blocks.
+
+Each optimization on its own preserved the baseline's greedy choice at all 16 sampled positions across four prompts. Together they matched 15 of 16. At the differing position, the baseline favored a newline over `The` by 0.8125 logit units. KDA fusion alone tied the two tokens, and the combined version favored `The` by 0.125. All six runs produced the same 65-token greedy continuation on the separate timing prompt.
+
 ## GGUF results on 4 GiB and 8 GiB GPUs
 
 Tests used the NVIDIA T400 (4 GiB) with CUDA in WSL2 on NVIDIA driver 596.21 and the AMD Radeon Pro WX 5100 (8 GiB) with Vulkan on Windows driver 30.0.13018.2. Other workloads shared both cards. The launcher saw 1,532–1,710 MiB available on the T400 in the adaptive runs and used a 5,200 MiB budget on the WX 5100. The context column is the server's reported `n_ctx_slot`. Each timed run used the same 34-token arithmetic prompt and returned `391`. GPU buffers include the model, expert cache, context state and compute buffers reported by the server.
