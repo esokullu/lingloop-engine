@@ -63,6 +63,8 @@ The model has 23 physical MoE layers with 128 experts each and selects eight per
 
 `--expert-cache-mib` selects streaming unless `--placement auto` is explicit. `--ubatch-size` sets the maximum prompt tokens per GPU graph. Caches below 192 MiB default to a one-token microbatch. The runtime rejects cache sizes or GPU kernels that cannot serve all routed projections. With `--verbose`, startup reports cache slots and allocations, and graceful shutdown reports cache hits, uploads and CPU misses.
 
+At weight load time (when accelerator free memory leaves at least 512 MiB headroom and weights are not in host quantized/repacked buffers), `patches/01-lingloop.patch` packs `loop_msg_query` across core layers for a single batched depth-reader per pass with binary-tree state concatenation, merges `[ctrl_gain; ctrl_forget]` per control site, and merges matching per-layer KDA input projections (`q`/`k`/`v`/`ssm_f_a`/`ssm_g_a`/`ssm_beta`) with LoRA and low-VRAM fallback. On an Apple M4 Max (64 GiB, Metal, `Q4_K_M-BF16Out`, `-ngl 99 -c 2048 -b 512 -ub 512 --parallel 1`, median of 5 warm runs after warmup), uncached 550-token prompt processing rose from **1,784.7 to 1,826.1 tok/s** and 64-token decode rose from **90.8 to 91.9 tok/s** (91.5 tok/s after the 550-token prefill; exact greedy parity on all tested prompts).
+
 ## MLX performance on Apple M4 Max
 
 On an M4 Max with 64 GiB of unified memory, batching the readers and fusing the KDA layers together increased cached generation from **72.3 to 80.9 tokens/s** (about 12%). The benchmark ran the 4-bit model directly on the GPU with MLX 0.32.5 and macOS 26.0.1. Each row is the median of three warm runs in a fresh process, using the same 19-token prompt and 64 cached decode steps. Timings exclude model loading and HTTP serving. [Checkpoint at the tested revision](https://huggingface.co/webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit/tree/477ac2d0f72876090c4204008510676ab39d53c4)
@@ -79,6 +81,17 @@ On an M4 Max with 64 GiB of unified memory, batching the readers and fusing the 
 With KDA fusion off, batched readers improved generation by 8–10% in both test orders and reduced peak MLX memory from 5,485 to 5,307 MiB. The recommended GPU working set was 51.6 GiB. Swap usage stayed flat across all six blocks.
 
 Each optimization on its own preserved the baseline's greedy choice at all 16 sampled positions across four prompts. Together they matched 15 of 16. At the differing position, the baseline favored a newline over `The` by 0.8125 logit units. KDA fusion alone tied the two tokens, and the combined version favored `The` by 0.125. All six runs produced the same 65-token greedy continuation on the separate timing prompt.
+
+### Full projection packing and compiled ops
+
+Packing the remaining inference-time projections and compiling the small elementwise/routing ops (`scripts/mlx_model/optimize.py`, `kda.py`, `model.py`) further increased cached generation on the same M4 Max (MLX 0.32.5, macOS 26.0.1, [checkpoint `477ac2d0`](https://huggingface.co/webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit/tree/477ac2d0f72876090c4204008510676ab39d53c4)) from **80.9 to 100.3 tokens/s** (+24%):
+
+- **Loop adapter**: `mx.fast.rms_norm`, pre-stacked reader queries, fused `w_forget` + `w_gain` projections, and compiled cross-pass gate prep/apply.
+- **KDA**: 5-way `q`/`k`/`v`/`f`/`g` projection fusion (with `qkv` + `fg` fallback) and compiled output norm + gate.
+- **MLA**: 3-way `q_a_proj` + `kv_a_proj_with_mqa` + `g_proj` fusion and compiled output gate.
+- **MLP & MoE**: fused dense/shared `gate_proj` + `up_proj`, fused routed `SwitchGLU` `gate_proj` + `up_proj` (`gather_qmm`), pre-cast FP32 router weights, and compiled group routing + weighted combine.
+
+Measured on the 4-bit checkpoint with a 17-token prompt and 64 cached decode steps (median of three warm runs after one warmup): **100.3 tok/s** cached decode (runs: 99.3, 100.3, 101.2 tok/s), **337.7 tok/s** prompt, **5,354 MB** peak MLX memory, and **1.96 s** load + optimization time. Both `main` and the optimized path produced the identical 64-token greedy continuation.
 
 ### Streaming chat API on Apple M4 Max
 

@@ -77,7 +77,7 @@ index 09edd16..5c2bcb3 100644
      }
  
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index d1afda5..c2160f0 100644
+index d1afda5..6957770 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -293,6 +293,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
@@ -98,7 +98,171 @@ index d1afda5..c2160f0 100644
              // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
              return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
          }
-@@ -2827,7 +2829,7 @@ void llama_model::print_info() const {
+@@ -2160,6 +2162,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     }
+ 
+     load_tensors_hadamard();
++    post_load_tensors();
+ 
+     return true;
+ }
+@@ -2501,6 +2504,155 @@ void llama_model_base::load_tensors_hadamard() {
+             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
+ }
+ 
++ggml_backend_buffer_type_t llama_model_base::resolve_weight_buft(const ggml_tensor * w) const {
++    if (!w || !w->buffer) {
++        return nullptr;
++    }
++    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(w->buffer);
++    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
++            buft = ggml_backend_dev_buffer_type(dev);
++        }
++    } else if (ggml_backend_buffer_is_host(w->buffer)) {
++        buft = ggml_backend_cpu_buffer_type();
++    }
++    return buft;
++}
++
++bool llama_model_base::can_pack_dim1_weights(const ggml_tensor * a, const ggml_tensor * b) const {
++    if (!a || !b || !a->buffer || !b->buffer) {
++        return false;
++    }
++    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(a->buffer);
++    if (buft != ggml_backend_buffer_get_type(b->buffer)) {
++        return false;
++    }
++    // Never unpack/repack extra CPU buffer layouts (e.g. CPU_REPACK) or CPU quantized tensors
++    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
++            (buft != ggml_backend_dev_buffer_type(dev) || ggml_is_quantized(a->type))) {
++            return false;
++        }
++    } else if (ggml_backend_buffer_is_host(a->buffer) && ggml_is_quantized(a->type)) {
++        return false;
++    }
++    if (a->type != b->type || ggml_needs_scale(a->type)) {
++        return false;
++    }
++    if (a->ne[0] != b->ne[0] || a->ne[2] != 1 || a->ne[3] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
++        return false;
++    }
++    if (a->ne[0] % ggml_blck_size(a->type) != 0) {
++        return false;
++    }
++    if (w_scales.get(a) || w_scales.get(b) ||
++        w_scales.input_scale.count(a) || w_scales.input_scale.count(b) ||
++        prec_policy.prec_acc.count(a) || prec_policy.prec_acc.count(b) ||
++        prec_policy.prec_src1.count(a) || prec_policy.prec_src1.count(b) ||
++        hdmd.rot.count(a) || hdmd.rot.count(b)) {
++        return false;
++    }
++    return true;
++}
++
++void llama_model_base::pack_dim1_weights(ggml_backend_buffer_type_t buft, const std::vector<aux_pack_item> & items) {
++    if (!buft || items.empty()) {
++        return;
++    }
++
++    ggml_init_params init_params = {
++        /*.mem_size   =*/ items.size() * ggml_tensor_overhead(),
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(init_params) };
++    if (!ctx) {
++        return;
++    }
++
++    std::vector<ggml_tensor *> packed(items.size(), nullptr);
++    size_t max_bytes = 0;
++    size_t total_pack_bytes = 0;
++
++    for (size_t i = 0; i < items.size(); ++i) {
++        const auto & item = items[i];
++        if (item.parts.empty() || !item.dst) {
++            continue;
++        }
++        const ggml_tensor * p0 = item.parts[0];
++        if (!p0 || !p0->buffer) {
++            continue;
++        }
++        int64_t ne1_sum = 0;
++        size_t nbytes_sum = 0;
++        bool valid = true;
++        for (const ggml_tensor * part : item.parts) {
++            if (part != p0 && !can_pack_dim1_weights(p0, part)) {
++                valid = false;
++                break;
++            }
++            if (part->ne[0] % ggml_blck_size(part->type) != 0 || part->ne[2] != 1 || part->ne[3] != 1) {
++                valid = false;
++                break;
++            }
++            ne1_sum += part->ne[1];
++            nbytes_sum += ggml_nbytes(part);
++        }
++        if (!valid) {
++            continue;
++        }
++        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), p0->type, p0->ne[0], ne1_sum);
++        if (ggml_nbytes(t) != nbytes_sum) {
++            continue;
++        }
++        ggml_set_name(t, item.name.c_str());
++        packed[i] = t;
++        max_bytes = std::max(max_bytes, nbytes_sum);
++        total_pack_bytes += nbytes_sum;
++    }
++
++    if (max_bytes == 0) {
++        return;
++    }
++
++    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
++        if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
++            size_t free_bytes = 0;
++            size_t total_bytes = 0;
++            ggml_backend_dev_memory(dev, &free_bytes, &total_bytes);
++            if (total_bytes > 0 && free_bytes < total_pack_bytes + (512ull << 20)) {
++                return;
++            }
++        }
++    }
++
++    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
++    if (!buf) {
++        return;
++    }
++    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++
++    std::vector<uint8_t> staging(max_bytes);
++    for (size_t i = 0; i < items.size(); ++i) {
++        ggml_tensor * t = packed[i];
++        if (!t) {
++            continue;
++        }
++        size_t offset = 0;
++        for (const ggml_tensor * part : items[i].parts) {
++            const size_t nbytes = ggml_nbytes(part);
++            ggml_backend_tensor_get(part, staging.data() + offset, 0, nbytes);
++            offset += nbytes;
++        }
++        ggml_backend_tensor_set(t, staging.data(), 0, offset);
++        *items[i].dst = t;
++    }
++
++    std::vector<ggml_backend_buffer_ptr> buffers;
++    buffers.emplace_back(std::move(buf));
++    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
++}
++
+ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+     const buft_list_t * buft_list_layer = nullptr;
+     if (tn.bid != -1) {
+@@ -2827,7 +2979,7 @@ void llama_model::print_info() const {
              LLAMA_LOG_INFO("%s: expert_weights_norm   = %d\n",     __func__, hparams.expert_weights_norm);
          }
  
@@ -107,7 +271,7 @@ index d1afda5..c2160f0 100644
              LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
              LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp());
              LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n",     __func__, hparams.n_ff_shexp);
-@@ -3829,6 +3831,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+@@ -3829,6 +3981,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
          case LLM_ARCH_TINY_VOCA:
              return LLAMA_ROPE_TYPE_NORM;
          case LLM_ARCH_BAILINGMOE3:
@@ -115,6 +279,38 @@ index d1afda5..c2160f0 100644
              // VL files carry mrope sections; text-only files keep NORM rope
              return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NORM;
          // HY_V4 rotates consecutive pairs, matching the reference implementation
+diff --git a/src/llama-model.h b/src/llama-model.h
+index c333446..5f419c7 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -1075,6 +1075,9 @@ struct llama_model {
+     // optional, runs after the scale pass
+     virtual void post_arch_tensors(llama_model_loader &) {}
+ 
++    // optional, runs after all tensor data is resident on backends
++    virtual void post_load_tensors() {}
++
+ protected:
+     llama_model_params params;
+ 
+@@ -1132,6 +1135,17 @@ struct llama_model_base : public llama_model {
+     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
+     void load_tensors_hadamard();
+ 
++    struct aux_pack_item {
++        std::string name;
++        std::vector<const ggml_tensor *> parts;
++        ggml_tensor ** dst = nullptr;
++    };
++
++    // helpers: pack compatible read-only weights concatenated along dim 1 on their resident backend
++    ggml_backend_buffer_type_t resolve_weight_buft(const ggml_tensor * w) const;
++    bool can_pack_dim1_weights(const ggml_tensor * a, const ggml_tensor * b) const;
++    void pack_dim1_weights(ggml_backend_buffer_type_t buft, const std::vector<aux_pack_item> & items);
++
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
+     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
+ 
 diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
 index af1bd59..43e24c7 100644
 --- a/src/llama-quant.cpp
@@ -129,7 +325,7 @@ index af1bd59..43e24c7 100644
      }
  
 diff --git a/src/models/bailingmoe2-loop.cpp b/src/models/bailingmoe2-loop.cpp
-index 1f097e3..bfacfd4 100644
+index 1f097e3..2402b1d 100644
 --- a/src/models/bailingmoe2-loop.cpp
 +++ b/src/models/bailingmoe2-loop.cpp
 @@ -1,12 +1,12 @@
@@ -185,7 +381,7 @@ index 1f097e3..bfacfd4 100644
      const int64_t rank   = gate_rank;
      const llm_tensor down[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_ATTN_CTRL_DOWN,   LLM_TENSOR_LOOP_FFN_CTRL_DOWN };
      const llm_tensor gain[LOOP_CTRL_COUNT]   = { LLM_TENSOR_LOOP_ATTN_CTRL_GAIN,   LLM_TENSOR_LOOP_FFN_CTRL_GAIN };
-@@ -47,71 +47,95 @@ void llama_model_bailingmoe2_loop::load_arch_tensors(llama_model_loader & ml) {
+@@ -47,71 +47,225 @@ void llama_model_bailingmoe2_loop::load_arch_tensors(llama_model_loader & ml) {
      loop_layers.resize(core_end - core_start);
      for (uint32_t il = core_start; il < core_end; ++il) {
          auto & l = loop_layers[il - core_start];
@@ -205,26 +401,76 @@ index 1f097e3..bfacfd4 100644
 -void llama_model_bailingmoe2_loop::post_arch_tensors(llama_model_loader &) {
 -    for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
 -        layers[il] = layers[layer_phys(il)];
-+void bailing_loop::alias_layers(llama_model & model) const {
-+    for (int il = n_phys; il < (int) model.hparams.n_layer(); ++il) {
-+        model.layers[il] = model.layers[layer_phys(il)];
++void bailing_loop::pack_adapter(llama_model_base & model) {
++    if (loop_layers.empty()) {
++        return;
++    }
++
++    std::map<ggml_backend_buffer_type_t, std::vector<llama_model_base::aux_pack_item>> batches;
++
++    // Pack all core msg_query matrices into [n_embd, 2 * n_core] so mix() runs once per pass
++    std::vector<const ggml_tensor *> msg_parts;
++    msg_parts.reserve(loop_layers.size());
++    const ggml_tensor * q0 = loop_layers[0].msg_query;
++    bool can_pack_msgs = q0 != nullptr && q0->buffer != nullptr &&
++        q0->ne[1] == LOOP_CTRL_COUNT && model.can_pack_dim1_weights(q0, q0);
++    for (const auto & l : loop_layers) {
++        if (!can_pack_msgs) {
++            break;
++        }
++        if (l.msg_query != q0 && (!l.msg_query || l.msg_query->ne[1] != LOOP_CTRL_COUNT ||
++                !model.can_pack_dim1_weights(q0, l.msg_query))) {
++            can_pack_msgs = false;
++            break;
++        }
++        msg_parts.push_back(l.msg_query);
++    }
++    if (can_pack_msgs) {
++        if (ggml_backend_buffer_type_t buft = model.resolve_weight_buft(loop_layers.back().msg_query)) {
++            batches[buft].push_back({ "loop.msg_query.all", std::move(msg_parts), &all_msg_queries });
++        }
++    }
++
++    // Pack [ctrl_gain; ctrl_forget] into [gate_rank, 2 * n_embd] per control site
++    for (size_t i = 0; i < loop_layers.size(); ++i) {
++        auto & l = loop_layers[i];
++        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
++            if (!model.can_pack_dim1_weights(l.ctrl_gain[c], l.ctrl_forget[c])) {
++                continue;
++            }
++            if (ggml_backend_buffer_type_t buft = model.resolve_weight_buft(l.ctrl_gain[c])) {
++                batches[buft].push_back({
++                    format("blk.%u.loop_%s_ctrl_fg.weight",
++                           core_start + (uint32_t) i, c == LOOP_CTRL_ATTN ? "attn" : "ffn"),
++                    { l.ctrl_gain[c], l.ctrl_forget[c] },
++                    &l.ctrl_fg[c],
++                });
++            }
++        }
      }
++
++    for (auto & [buft, items] : batches) {
++        model.pack_dim1_weights(buft, items);
++    }
++
++    size_t n_ctrl_fg = 0;
++    for (const auto & l : loop_layers) {
++        for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
++            if (l.ctrl_fg[c]) {
++                ++n_ctrl_fg;
++            }
++        }
++    }
++    LLAMA_LOG_INFO("%s: packed loop adapter (all_msg_queries=%d, ctrl_fg=%zu/%zu)\n",
++            __func__, all_msg_queries ? 1 : 0, n_ctrl_fg, loop_layers.size() * LOOP_CTRL_COUNT);
  }
  
 -std::unique_ptr<llm_graph_context> llama_model_bailingmoe2_loop::build_arch_graph(const llm_graph_params & params) const {
 -    return std::make_unique<graph>(params);
-+static ggml_tensor * mix(
-+        llm_graph_context & g,
-+        ggml_tensor * key_stack,
-+        ggml_tensor * raw_stack_t,
-+        ggml_tensor * query) {
-+    ggml_tensor * queries = g.n_tokens == 1 ? query :
-+        ggml_repeat(g.ctx0, query, ggml_new_tensor_3d(g.ctx0, GGML_TYPE_F32, g.n_embd, query->ne[1], g.n_tokens));
-+
-+    ggml_tensor * scores = ggml_mul_mat(g.ctx0, key_stack, queries);
-+    scores = ggml_soft_max_ext(g.ctx0, scores, nullptr, 1.0f/sqrtf(float(g.n_embd)), 0.0f);
-+
-+    return ggml_mul_mat(g.ctx0, scores, raw_stack_t); // [LOOP_CTRL_COUNT, g.n_embd, g.n_tokens]
++void bailing_loop::alias_layers(llama_model & model) const {
++    for (int il = n_phys; il < (int) model.hparams.n_layer(); ++il) {
++        model.layers[il] = model.layers[layer_phys(il)];
++    }
  }
  
 -llama_model_bailingmoe2_loop::graph::graph(const llm_graph_params & params) :
@@ -232,6 +478,41 @@ index 1f097e3..bfacfd4 100644
 -    const auto & m = static_cast<const llama_model_bailingmoe2_loop &>(model);
 -    const int start = (int) m.core_start;
 -    const int end   = (int) m.core_end;
++// Compute messages shaped [n_embd, n_tokens, n_slots] so each [n_embd, n_tokens] slot slice is contiguous
++static ggml_tensor * mix(
++        llm_graph_context & g,
++        ggml_tensor * key_stack,
++        ggml_tensor * raw_stack_t,
++        ggml_tensor * query) {
++    ggml_tensor * queries = g.n_tokens == 1 ? query :
++        ggml_repeat(g.ctx0, query, ggml_new_tensor_3d(g.ctx0, query->type, g.n_embd, query->ne[1], g.n_tokens));
+ 
+-    ggml_tensor * cur         = build_inp_embd(model.tok_embd);
+-    ggml_tensor * inp_pos     = build_inp_pos();
+-    auto        * inp_attn    = build_attn_inp_kv();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * scores = ggml_mul_mat(g.ctx0, key_stack, queries);
++    scores = ggml_soft_max_ext(g.ctx0, scores, nullptr, 1.0f/sqrtf(float(g.n_embd)), 0.0f);
++
++    ggml_tensor * msgs = ggml_mul_mat(g.ctx0, raw_stack_t, scores); // [n_embd, n_slots, n_tokens]
++    if (g.n_tokens == 1) {
++        return ggml_reshape_3d(g.ctx0, msgs, g.n_embd, 1, msgs->ne[1]);
++    }
++    return ggml_cont(g.ctx0, ggml_permute(g.ctx0, msgs, 0, 2, 1, 3)); // [n_embd, n_tokens, n_slots]
++}
++
++bool bailing_loop::has_lora_for(const llama_adapter_loras * loras, ggml_tensor * w) {
++    if (!loras || !w) {
++        return false;
++    }
++    for (const auto & lora : *loras) {
++        if (lora.first->get_weight(w) != nullptr) {
++            return true;
++        }
++    }
++    return false;
++}
++
 +ggml_tensor * bailing_loop::control(
 +        llm_graph_context & g,
 +        ggml_tensor * cur,
@@ -241,23 +522,47 @@ index 1f097e3..bfacfd4 100644
 +    if (loop == nullptr) {
 +        return cur;
 +    }
-+    ggml_tensor * view = ggml_view_3d(g.ctx0, messages, 1, g.n_embd, g.n_tokens,
-+            messages->nb[1], messages->nb[2], ctrl * messages->nb[0]);
-+    ggml_tensor * message = ggml_reshape_2d(g.ctx0, ggml_cont(g.ctx0, view), g.n_embd, g.n_tokens);
-+    ggml_tensor * gate = ggml_concat(g.ctx0, ggml_reshape_3d(g.ctx0, cur, g.n_embd, 1, g.n_tokens), ggml_reshape_3d(g.ctx0, message, g.n_embd, 1, g.n_tokens), 1);
++    ggml_tensor * message = ggml_view_2d(g.ctx0, messages, g.n_embd, g.n_tokens,
++            messages->nb[1], (size_t) ctrl * messages->nb[2]);
++
++    ggml_tensor * gate = ggml_concat(g.ctx0,
++            ggml_reshape_3d(g.ctx0, cur,     g.n_embd, 1, g.n_tokens),
++            ggml_reshape_3d(g.ctx0, message, g.n_embd, 1, g.n_tokens), 1);
 +    gate = ggml_reshape_2d(g.ctx0, ggml_rms_norm(g.ctx0, gate, 1e-6f), 2*g.n_embd, g.n_tokens);
 +    gate = g.build_lora_mm(loop->ctrl_down[ctrl], gate);
++
++    const bool use_packed_fg = loop->ctrl_fg[ctrl] != nullptr &&
++        !has_lora_for(g.loras, loop->ctrl_gain[ctrl]) &&
++        !has_lora_for(g.loras, loop->ctrl_forget[ctrl]);
++
++    if (use_packed_fg) {
++        ggml_tensor * fg = ggml_tanh(g.ctx0, g.build_lora_mm(loop->ctrl_fg[ctrl], gate));
++        ggml_tensor * gain   = nullptr;
++        ggml_tensor * forget = nullptr;
++        ggml_tensor * cur_g  = cur;
++        ggml_tensor * msg_g  = message;
++        if (g.n_tokens == 1) {
++            gain   = ggml_view_2d(g.ctx0, fg, g.n_embd, 1, fg->nb[1], 0);
++            forget = ggml_view_2d(g.ctx0, fg, g.n_embd, 1, fg->nb[1], (size_t) g.n_embd * ggml_type_size(fg->type));
++        } else {
++            ggml_tensor * fg_3d = ggml_reshape_3d(g.ctx0, fg, g.n_embd, 2, g.n_tokens);
++            gain   = ggml_view_3d(g.ctx0, fg_3d, g.n_embd, 1, g.n_tokens, fg_3d->nb[1], fg_3d->nb[2], 0);
++            forget = ggml_view_3d(g.ctx0, fg_3d, g.n_embd, 1, g.n_tokens, fg_3d->nb[1], fg_3d->nb[2], fg_3d->nb[1]);
++            cur_g  = ggml_reshape_3d(g.ctx0, cur,     g.n_embd, 1, g.n_tokens);
++            msg_g  = ggml_reshape_3d(g.ctx0, message, g.n_embd, 1, g.n_tokens);
++        }
++        ggml_tensor * out = ggml_add(g.ctx0,
++                ggml_sub(g.ctx0, cur_g, ggml_mul(g.ctx0, cur_g, forget)),
++                ggml_mul(g.ctx0, msg_g, gain));
++        return g.n_tokens > 1 ? ggml_reshape_2d(g.ctx0, out, g.n_embd, g.n_tokens) : out;
++    }
  
--    ggml_tensor * cur         = build_inp_embd(model.tok_embd);
--    ggml_tensor * inp_pos     = build_inp_pos();
--    auto        * inp_attn    = build_attn_inp_kv();
--    ggml_tensor * inp_out_ids = build_inp_out_ids();
 +    ggml_tensor * gain   = ggml_tanh(g.ctx0, g.build_lora_mm(loop->ctrl_gain[ctrl],   gate));
 +    ggml_tensor * forget = ggml_tanh(g.ctx0, g.build_lora_mm(loop->ctrl_forget[ctrl], gate));
 +
-+    return ggml_add(g.ctx0, ggml_sub(g.ctx0, cur, ggml_mul(g.ctx0, forget, cur)), ggml_mul(g.ctx0, gain, message));
++    return ggml_add(g.ctx0, ggml_sub(g.ctx0, cur, ggml_mul(g.ctx0, cur, forget)), ggml_mul(g.ctx0, message, gain));
 +}
- 
++
 +ggml_tensor * bailing_loop::build(llm_graph_context & g, ggml_tensor * cur, const block_fn & block) const {
 +    const int start = (int) core_start;
 +    const int end   = (int) core_end;
@@ -274,21 +579,41 @@ index 1f097e3..bfacfd4 100644
 -    for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
 +    for (uint32_t pass = 0; pass < n_passes; ++pass) {
          cur = h_prelude;
-         ggml_tensor * key_stack   = nullptr;
-         ggml_tensor * raw_stack_t = nullptr;
+-        ggml_tensor * key_stack   = nullptr;
+-        ggml_tensor * raw_stack_t = nullptr;
++        ggml_tensor * key_stack    = nullptr;
++        ggml_tensor * raw_stack_t  = nullptr;
++        ggml_tensor * all_messages = nullptr;
  
          if (pass > 0) {
              GGML_ASSERT(!prev_states.empty());
 -            ggml_tensor * raw_stack = ggml_reshape_3d(ctx0, prev_states[0], n_embd, 1, n_tokens);
-+            ggml_tensor * raw_stack = ggml_reshape_3d(g.ctx0, prev_states[0], g.n_embd, 1, g.n_tokens);
-             for (size_t s = 1; s < prev_states.size(); ++s) {
+-            for (size_t s = 1; s < prev_states.size(); ++s) {
 -                raw_stack = ggml_concat(ctx0, raw_stack, ggml_reshape_3d(ctx0, prev_states[s], n_embd, 1, n_tokens), 1);
-+                raw_stack = ggml_concat(g.ctx0, raw_stack, ggml_reshape_3d(g.ctx0, prev_states[s], g.n_embd, 1, g.n_tokens), 1);
++            std::vector<ggml_tensor *> stack;
++            stack.reserve(prev_states.size());
++            for (ggml_tensor * st : prev_states) {
++                stack.push_back(ggml_reshape_3d(g.ctx0, st, g.n_embd, 1, g.n_tokens));
++            }
++            while (stack.size() > 1) {
++                std::vector<ggml_tensor *> next;
++                next.reserve((stack.size() + 1) / 2);
++                for (size_t i = 0; i + 1 < stack.size(); i += 2) {
++                    next.push_back(ggml_concat(g.ctx0, stack[i], stack[i + 1], 1));
++                }
++                if (stack.size() & 1) {
++                    next.push_back(stack.back());
++                }
++                stack = std::move(next);
++            }
++            ggml_tensor * raw_stack = stack[0];
++            key_stack   = ggml_rms_norm(g.ctx0, raw_stack, 1e-6f);
++            raw_stack_t = ggml_cont(g.ctx0, ggml_transpose(g.ctx0, raw_stack));
++            if (all_msg_queries) {
++                all_messages = mix(g, key_stack, raw_stack_t, all_msg_queries);
              }
 -            key_stack   = ggml_rms_norm(ctx0, raw_stack, 1e-6f);
 -            raw_stack_t = ggml_cont(ctx0, ggml_transpose(ctx0, raw_stack));
-+            key_stack   = ggml_rms_norm(g.ctx0, raw_stack, 1e-6f);
-+            raw_stack_t = ggml_cont(g.ctx0, ggml_transpose(g.ctx0, raw_stack));
          }
  
          std::vector<ggml_tensor *> cur_states;
@@ -304,13 +629,17 @@ index 1f097e3..bfacfd4 100644
 -                const auto & loop = m.loop_layers[(size_t) (ip - start)];
 -                ggml_tensor * messages = mix(key_stack, raw_stack_t, loop.msg_query);
 -                cur = build_layer(il, ip, cur, inp_pos, inp_attn, inp_out_ids, false, messages, &loop);
-+                const auto & loop = loop_layers[(size_t) (ip - start)];
-+                ggml_tensor * messages = mix(g, key_stack, raw_stack_t, loop.msg_query);
++                const size_t c = (size_t) (ip - start);
++                const auto & loop = loop_layers[c];
++                ggml_tensor * messages = all_messages
++                    ? ggml_view_3d(g.ctx0, all_messages, g.n_embd, g.n_tokens, LOOP_CTRL_COUNT,
++                            all_messages->nb[1], all_messages->nb[2], (c * LOOP_CTRL_COUNT) * all_messages->nb[2])
++                    : mix(g, key_stack, raw_stack_t, loop.msg_query);
 +                cur = block(il, ip, cur, false, messages, &loop);
              }
              cur_states.push_back(cur);
          }
-@@ -119,10 +143,44 @@ llama_model_bailingmoe2_loop::graph::graph(const llm_graph_params & params) :
+@@ -119,10 +273,44 @@ llama_model_bailingmoe2_loop::graph::graph(const llm_graph_params & params) :
      }
  
      // Coda layers core_end..n_phys-1
@@ -427,7 +756,7 @@ index a349673..18c2ef7 100644
      // MoE branch
      cur = build_norm(ffn_in, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
 diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
-index 112ad92..8f25eb6 100644
+index 112ad92..d1ddcd5 100644
 --- a/src/models/bailingmoe3.cpp
 +++ b/src/models/bailingmoe3.cpp
 @@ -68,7 +68,7 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
@@ -439,7 +768,7 @@ index 112ad92..8f25eb6 100644
          auto & layer = layers[il];
  
          layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), { n_embd }, trunk_flags);
-@@ -153,6 +153,16 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
+@@ -153,6 +153,73 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
      }
  }
  
@@ -453,10 +782,93 @@ index 112ad92..8f25eb6 100644
 +    load_adapter(*this);
 +}
 +
++void llama_model_bailingmoe3::pack_kda() {
++    const int n_phys = n_layer_phys();
++    kda_packed.assign((size_t) n_phys, {});
++
++    std::map<ggml_backend_buffer_type_t, std::vector<aux_pack_item>> batches;
++    for (int ip = 0; ip < n_phys; ++ip) {
++        if (!hparams.is_recr(ip)) {
++            continue;
++        }
++        const auto & layer = layers[ip];
++        if (!can_pack_dim1_weights(layer.wq, layer.wk)) {
++            continue;
++        }
++        ggml_backend_buffer_type_t buft = resolve_weight_buft(layer.wq);
++        if (!buft) {
++            continue;
++        }
++        auto & kp = kda_packed[ip];
++        std::vector<const ggml_tensor *> parts = { layer.wq, layer.wk };
++        int64_t off = layer.wq->ne[1] + layer.wk->ne[1];
++        kp.off_k = layer.wq->ne[1];
++        if (can_pack_dim1_weights(layer.wq, layer.wv)) {
++            kp.has_v = true;
++            kp.off_v = off;
++            parts.push_back(layer.wv);
++            off += layer.wv->ne[1];
++        }
++        if (can_pack_dim1_weights(layer.wq, layer.ssm_f_a)) {
++            kp.has_fa = true;
++            kp.off_fa = off;
++            parts.push_back(layer.ssm_f_a);
++            off += layer.ssm_f_a->ne[1];
++        }
++        if (can_pack_dim1_weights(layer.wq, layer.ssm_g_a)) {
++            kp.has_ga = true;
++            kp.off_ga = off;
++            parts.push_back(layer.ssm_g_a);
++            off += layer.ssm_g_a->ne[1];
++        }
++        if (can_pack_dim1_weights(layer.wq, layer.ssm_beta)) {
++            kp.has_beta = true;
++            kp.off_beta = off;
++            parts.push_back(layer.ssm_beta);
++            off += layer.ssm_beta->ne[1];
++        }
++        batches[buft].push_back({
++            format("blk.%d.kda_packed.weight", ip),
++            std::move(parts),
++            &kp.packed,
++        });
++    }
++
++    for (auto & [buft, items] : batches) {
++        pack_dim1_weights(buft, items);
++    }
++}
++
  std::unique_ptr<llm_graph_context> llama_model_bailingmoe3::build_arch_graph(const llm_graph_params & params) const {
      if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
          return std::make_unique<graph_mtp>(params);
-@@ -224,12 +234,14 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -168,14 +235,23 @@ ggml_tensor * llama_model_bailingmoe3::graph::build_causal_conv1d(
+     const int64_t conv_state_size = (d_conv - 1) * d_inner;
+     const int64_t total_state_size = 3 * conv_state_size;
+ 
+-    ggml_tensor * x_proj = build_lora_mm(proj_w, x);
+-    x_proj = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
++    ggml_tensor * x_proj = proj_w ? build_lora_mm(proj_w, x) : x;
+ 
+     ggml_tensor * conv_x = nullptr;
+     if (cparams.rs_replay) {
++        if (!ggml_is_contiguous(x_proj)) {
++            x_proj = ggml_cont(ctx0, x_proj);
++        }
++        x_proj = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
+         // the row holds the q, k and v conv histories one after the other
+         conv_x = build_conv_state_replay(inp_rs, conv_states_all, x_proj, d_conv - 1, d_inner, il, conv_state_all, qkv);
+     } else {
++        if (n_seqs > 1) {
++            if (!ggml_is_contiguous(x_proj)) {
++                x_proj = ggml_cont(ctx0, x_proj);
++            }
++            x_proj = ggml_reshape_3d(ctx0, x_proj, d_inner, n_seq_tokens, n_seqs);
++        }
+         ggml_tensor * conv_state = ggml_view_3d(ctx0, conv_state_all, d_conv - 1, d_inner, n_seqs,
+                 (d_conv - 1) * ggml_element_size(conv_state_all),
+                 total_state_size * ggml_element_size(conv_state_all),
+@@ -224,12 +300,14 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
      GGML_ASSERT(ubatch.equal_seqs());
      GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
  
@@ -476,7 +888,74 @@ index 112ad92..8f25eb6 100644
          cb(cur, "attn_norm", il);
  
          if (hparams.is_recr(il)) {
-@@ -327,15 +339,21 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -237,17 +315,36 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+             ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+             ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
+ 
++            const auto & m3 = static_cast<const llama_model_bailingmoe3 &>(model);
++            const auto * kp = (size_t) phys < m3.kda_packed.size() ? &m3.kda_packed[phys] : nullptr;
++            const bool use_kp = kp && kp->packed != nullptr &&
++                !bailing_loop::has_lora_for(loras, layer.wq) && !bailing_loop::has_lora_for(loras, layer.wk) &&
++                (!kp->has_v    || !bailing_loop::has_lora_for(loras, layer.wv)) &&
++                (!kp->has_fa   || !bailing_loop::has_lora_for(loras, layer.ssm_f_a)) &&
++                (!kp->has_ga   || !bailing_loop::has_lora_for(loras, layer.ssm_g_a)) &&
++                (!kp->has_beta || !bailing_loop::has_lora_for(loras, layer.ssm_beta));
++
++            ggml_tensor * kda_proj = use_kp ? build_lora_mm(kp->packed, cur) : nullptr;
++            auto slice_kda = [&](int64_t col_off, int64_t cols) -> ggml_tensor * {
++                return ggml_view_2d(ctx0, kda_proj, cols, n_tokens,
++                        kda_proj->nb[1], (size_t) col_off * kda_proj->nb[0]);
++            };
++
++            ggml_tensor * q_in = use_kp ? slice_kda(0, d_inner) : cur;
++            ggml_tensor * k_in = use_kp ? slice_kda(kp->off_k, d_inner) : cur;
++            ggml_tensor * v_in = (use_kp && kp->has_v) ? slice_kda(kp->off_v, d_inner) : cur;
++
+             ggml_tensor * q = build_causal_conv1d(
+-                    inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
++                    inp_rs, conv_states_all, conv_state_all, 0, q_in, use_kp ? nullptr : layer.wq, layer.ssm_q_conv,
+                     d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+             ggml_tensor * k = build_causal_conv1d(
+-                    inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
++                    inp_rs, conv_states_all, conv_state_all, 1, k_in, use_kp ? nullptr : layer.wk, layer.ssm_k_conv,
+                     d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+             ggml_tensor * v = build_causal_conv1d(
+-                    inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
++                    inp_rs, conv_states_all, conv_state_all, 2, v_in, (use_kp && kp->has_v) ? nullptr : layer.wv, layer.ssm_v_conv,
+                     d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+ 
+-            ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
++            ggml_tensor * gate = (use_kp && kp->has_fa) ? slice_kda(kp->off_fa, d_inner) : build_lora_mm(layer.ssm_f_a, cur);
+             gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
+             gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
+             ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
+@@ -255,8 +352,8 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+             gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
+             cb(gate, "kda_gate", il);
+ 
+-            ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
+-            beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
++            ggml_tensor * beta = (use_kp && kp->has_beta) ? slice_kda(kp->off_beta, n_head) : build_lora_mm(layer.ssm_beta, cur);
++            beta = ggml_reshape_4d(ctx0, ggml_sigmoid(ctx0, beta), 1, n_head, n_seq_tokens, n_seqs);
+ 
+             q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
+             k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+@@ -268,11 +365,11 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+             ggml_tensor * out = build_recurrent_attn(
+                     inp_rs, states_all, q, k, v, gate, beta, state, il);
+ 
+-            ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
+-            out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
++            ggml_tensor * out_gate = (use_kp && kp->has_ga) ? slice_kda(kp->off_ga, d_inner) : build_lora_mm(layer.ssm_g_a, cur);
++            out_gate = ggml_reshape_3d(ctx0, ggml_sigmoid(ctx0, out_gate), head_dim, n_head, n_tokens);
+             out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
+             out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
+-            out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));
++            out = ggml_mul(ctx0, out, out_gate);
+             cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, out, d_inner, n_tokens));
+             cb(cur, "kda_out", il);
+         } else {
+@@ -327,15 +424,21 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
              cb(cur, "mla_out", il);
          }
  
@@ -501,7 +980,7 @@ index 112ad92..8f25eb6 100644
              cur = build_ffn(cur,
                      layer.ffn_up, nullptr,
                      layer.ffn_gate, nullptr,
-@@ -353,7 +371,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -353,7 +456,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
                      hparams.expert_weights_norm,
                      hparams.expert_weights_scale,
                      (llama_expert_gating_func_type) hparams.expert_gating_func,
@@ -510,7 +989,7 @@ index 112ad92..8f25eb6 100644
              ggml_tensor * shared = build_ffn(cur,
                      layer.ffn_up_shexp, nullptr,
                      layer.ffn_gate_shexp, nullptr,
-@@ -365,7 +383,15 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+@@ -365,7 +468,15 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
          cur = ggml_add(ctx0, cur, ffn_inp);
          cur = build_cvec(cur, il);
          cb(cur, "l_out", il);
@@ -528,7 +1007,7 @@ index 112ad92..8f25eb6 100644
  
      ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 diff --git a/src/models/models.h b/src/models/models.h
-index e122d8e..2c6512a 100644
+index e122d8e..9bd109b 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -2229,13 +2229,8 @@ struct llama_model_bailingmoe : public llama_model_base {
@@ -547,8 +1026,11 @@ index e122d8e..2c6512a 100644
      enum { LOOP_CTRL_ATTN, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
  
      struct loop_layer {
-@@ -2245,6 +2240,34 @@ struct llama_model_bailingmoe2 : public llama_model_base {
+@@ -2243,8 +2238,40 @@ struct llama_model_bailingmoe2 : public llama_model_base {
+         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
+         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
          ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
++        ggml_tensor * ctrl_fg[LOOP_CTRL_COUNT]     = {};
      };
  
 +    int layer_phys(int il) const;
@@ -560,10 +1042,13 @@ index e122d8e..2c6512a 100644
 +    uint32_t gate_rank  = 0;
 +
 +    std::vector<loop_layer> loop_layers;
++    ggml_tensor * all_msg_queries = nullptr;
 +
 +    void expand_hparams(llama_model_loader & ml, llama_hparams & hparams);
 +    void load_adapter(llama_model_base & model);
++    void pack_adapter(llama_model_base & model);
 +    void alias_layers(llama_model & model) const;
++    static bool has_lora_for(const llama_adapter_loras * loras, ggml_tensor * w);
 +
 +    using block_fn = std::function<ggml_tensor *(int slot, int phys, ggml_tensor * input,
 +            bool crop, ggml_tensor * messages, const loop_layer * loop)>;
@@ -582,7 +1067,7 @@ index e122d8e..2c6512a 100644
      struct graph : public llm_graph_context {
          graph(const llm_graph_params & params);
  
-@@ -2252,18 +2275,16 @@ struct llama_model_bailingmoe2 : public llama_model_base {
+@@ -2252,35 +2279,24 @@ struct llama_model_bailingmoe2 : public llama_model_base {
          struct no_build {};
          graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
  
@@ -603,7 +1088,8 @@ index e122d8e..2c6512a 100644
      llama_model_bailingmoe2_loop(const struct llama_model_params & params) : llama_model_bailingmoe2(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
      void load_arch_tensors(llama_model_loader & ml) override;
-@@ -2271,16 +2292,6 @@ struct llama_model_bailingmoe2_loop : public llama_model_bailingmoe2 {
+     void post_arch_tensors(llama_model_loader & ml) override;
++    void post_load_tensors() override { pack_adapter(*this); }
  
      int n_layer_phys() const override { return n_phys; }
      uint32_t graph_nodes_per_tensor() const override { return std::max<uint32_t>(16u, 8u * n_passes); }
@@ -620,15 +1106,33 @@ index e122d8e..2c6512a 100644
      struct graph : public llama_model_bailingmoe2::graph {
          graph(const llm_graph_params & params);
      };
-@@ -2292,6 +2303,7 @@ struct llama_model_bailingmoe3 : public llama_model_base {
+@@ -2292,8 +2308,25 @@ struct llama_model_bailingmoe3 : public llama_model_base {
      llama_model_bailingmoe3(const struct llama_model_params & params) : llama_model_base(params) {}
      void load_arch_hparams(llama_model_loader & ml) override;
      void load_arch_tensors(llama_model_loader & ml) override;
++    void post_load_tensors() override { pack_kda(); }
 +    virtual int n_layer_phys() const { return hparams.n_layer(); }
      uint32_t graph_nodes_per_tensor() const override { return 32; }
  
++    struct kda_packed_layer {
++        ggml_tensor * packed = nullptr;
++        bool has_v    = false;
++        bool has_fa   = false;
++        bool has_ga   = false;
++        bool has_beta = false;
++        int64_t off_k    = 0;
++        int64_t off_v    = 0;
++        int64_t off_fa   = 0;
++        int64_t off_ga   = 0;
++        int64_t off_beta = 0;
++    };
++    std::vector<kda_packed_layer> kda_packed;
++    void pack_kda();
++
      struct graph : public llm_build_delta_net_base {
-@@ -2310,6 +2322,15 @@ struct llama_model_bailingmoe3 : public llama_model_base {
+         graph(const llm_graph_params & params);
+ 
+@@ -2310,6 +2343,16 @@ struct llama_model_bailingmoe3 : public llama_model_base {
      std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
  };
  
@@ -637,6 +1141,7 @@ index e122d8e..2c6512a 100644
 +    void load_arch_hparams(llama_model_loader & ml) override;
 +    void load_arch_tensors(llama_model_loader & ml) override;
 +    void post_arch_tensors(llama_model_loader &) override { alias_layers(*this); }
++    void post_load_tensors() override { pack_kda(); pack_adapter(*this); }
 +    int n_layer_phys() const override { return n_phys; }
 +    uint32_t graph_nodes_per_tensor() const override { return 32u * n_passes; }
 +};

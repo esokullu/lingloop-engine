@@ -55,12 +55,22 @@ class FusedKDATests(unittest.TestCase):
     def test_quantized_prefill_padding_and_decode(self):
         nn.quantize(self.reference, group_size=32, bits=4)
         self.check_cache_and_outputs()
-        packed = self.layer.attention.qkv
+        packed = self.layer.attention.qkvfg
+        self.assertIsNotNone(packed)
         for name in ("weight", "scales", "biases"):
             expected = mx.concatenate([p[name] for p in (
                 self.reference.q_proj, self.reference.k_proj, self.reference.v_proj,
+                self.reference.f_proj, self.reference.g_proj,
             )])
             self.assertTrue(mx.array_equal(packed[name], expected).item())
+
+    def test_split_qkv_and_fg_formats_fallback_to_two_projections(self):
+        self.reference.f_proj = nn.QuantizedLinear.from_linear(self.reference.f_proj, group_size=32, bits=4)
+        self.reference.g_proj = nn.QuantizedLinear.from_linear(self.reference.g_proj, group_size=32, bits=4)
+        self.check_cache_and_outputs()
+        self.assertIsNone(self.layer.attention.qkvfg)
+        self.assertIsNotNone(self.layer.attention.qkv)
+        self.assertIsNotNone(self.layer.attention.fg)
 
     def test_mixed_projection_formats_keep_native_layer(self):
         self.reference.q_proj = nn.QuantizedLinear.from_linear(self.reference.q_proj, group_size=32, bits=4)
