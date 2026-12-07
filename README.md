@@ -80,6 +80,17 @@ With KDA fusion off, batched readers improved generation by 8–10% in both test
 
 Each optimization on its own preserved the baseline's greedy choice at all 16 sampled positions across four prompts. Together they matched 15 of 16. At the differing position, the baseline favored a newline over `The` by 0.8125 logit units. KDA fusion alone tied the two tokens, and the combined version favored `The` by 0.125. All six runs produced the same 65-token greedy continuation on the separate timing prompt.
 
+### Full projection packing and compiled ops
+
+Packing the remaining inference-time projections and compiling the small elementwise/routing ops (`scripts/mlx_model/optimize.py`, `kda.py`, `model.py`) further increased cached generation on the same M4 Max (MLX 0.32.5, macOS 26.0.1, [checkpoint `477ac2d0`](https://huggingface.co/webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit/tree/477ac2d0f72876090c4204008510676ab39d53c4)) from **80.9 to 100.3 tokens/s** (+24%):
+
+- **Loop adapter**: `mx.fast.rms_norm`, pre-stacked reader queries, fused `w_forget` + `w_gain` projections, and compiled cross-pass gate prep/apply.
+- **KDA**: 5-way `q`/`k`/`v`/`f`/`g` projection fusion (with `qkv` + `fg` fallback) and compiled output norm + gate.
+- **MLA**: 3-way `q_a_proj` + `kv_a_proj_with_mqa` + `g_proj` fusion and compiled output gate.
+- **MLP & MoE**: fused dense/shared `gate_proj` + `up_proj`, fused routed `SwitchGLU` `gate_proj` + `up_proj` (`gather_qmm`), pre-cast FP32 router weights, and compiled group routing + weighted combine.
+
+Measured on the 4-bit checkpoint with a 17-token prompt and 64 cached decode steps (median of three warm runs after one warmup): **100.3 tok/s** cached decode (runs: 99.3, 100.3, 101.2 tok/s), **337.7 tok/s** prompt, **5,354 MB** peak MLX memory, and **1.96 s** load + optimization time. Both `main` and the optimized path produced the identical 64-token greedy continuation.
+
 ### Streaming chat API on Apple M4 Max
 
 The same M4 Max served the 4-bit checkpoint over the local OpenAI-compatible `/v1/chat/completions` endpoint with a 2,048-token context. Compared with the baseline (`46c559a`), the optimized server (`419ff59`) delivered the first visible text **7.3 ms earlier** on the short prompt and **95.0 ms earlier** on the long prompt (median reductions of 8.1% and 18.1%). After the first text arrived, median streaming throughput increased by **11.0%** and **10.3%**, respectively.
