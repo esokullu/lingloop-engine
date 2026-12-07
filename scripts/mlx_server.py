@@ -90,15 +90,15 @@ def trusted_model_classes(config):
 def load_lingloop(path):
     from mlx_lm.utils import load_model, load_tokenizer
     if __package__:
-        from .mlx_model.kda import optimize_kda
+        from .mlx_model.optimize import optimize_model
     else:
-        from mlx_model.kda import optimize_kda
+        from mlx_model.optimize import optimize_model
 
     # Override the checkpoint's model_file with the same implementation shipped
     # in this repository. Neither the model nor the tokenizer executes Hub code.
     model, config = load_model(path, model_config={"model_file": None}, get_model_classes=trusted_model_classes,
                                trust_remote_code=False)
-    optimize_kda(model)
+    optimize_model(model)
     tokenizer = load_tokenizer(path, {"trust_remote_code": False, "tool_parser_type": "glm47"},
                                eos_token_ids=config.get("eos_token_id"))
     return model, tokenizer, config

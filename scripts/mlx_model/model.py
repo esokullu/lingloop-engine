@@ -28,8 +28,20 @@ class ModelArgs(bailing_moe_v3.ModelArgs):
 
 
 def _rms_norm_fp32(x):
-    x = x.astype(mx.float32)
-    return x * mx.rsqrt(mx.mean(mx.square(x), axis=-1, keepdims=True) + 1e-6)
+    return mx.fast.rms_norm(x.astype(mx.float32), None, 1e-6)
+
+
+@mx.compile
+def _gate_prep(x, message):
+    return mx.concatenate((_rms_norm_fp32(x), _rms_norm_fp32(message)), axis=-1)
+
+
+@mx.compile
+def _gate_apply(x, message, forget_logits, gain_logits):
+    forget = mx.tanh(forget_logits)
+    gain = mx.tanh(gain_logits)
+    delta = -forget * x.astype(mx.float32) + gain * message.astype(mx.float32)
+    return x + delta.astype(x.dtype)
 
 
 class DepthAttentionReader(nn.Module):
@@ -55,12 +67,9 @@ class CrossPassGate(nn.Module):
         self.w_gain.weight = mx.zeros((hidden_size, rank), dtype=mx.float32)
 
     def __call__(self, x, message):
-        inputs = mx.concatenate((_rms_norm_fp32(x), _rms_norm_fp32(message)), axis=-1)
+        inputs = _gate_prep(x, message)
         state = self.w_down(inputs)
-        forget = mx.tanh(self.w_forget(state))
-        gain = mx.tanh(self.w_gain(state))
-        delta = -forget * x.astype(mx.float32) + gain * message.astype(mx.float32)
-        return x + delta.astype(x.dtype)
+        return _gate_apply(x, message, self.w_forget(state), self.w_gain(state))
 
 
 class LoopAdapter(nn.Module):
