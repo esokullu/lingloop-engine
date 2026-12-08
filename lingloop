@@ -25,6 +25,13 @@ MLX_MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit"
 MLX_MODEL_REV = "477ac2d0f72876090c4204008510676ab39d53c4"
 MLX_MODEL_DIRNAME = "lingloop-mlx-4bit"
 BF16_OUTPUT_MIB = 461  # 460.5 MiB for both published checkpoints, rounded up for alignment
+UBATCH_LADDER = (512, 256, 128, 64, 16, 4, 1)
+STREAM_LADDER = (256, 64, 32, 16, 4, 1)
+UBATCH_CHOICES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+MAX_AUTO_SLOTS = 4
+GRAPH_BUFFER_STEP_MIB = 512  # headroom a smaller prompt graph can still recover
+MIN_USEFUL_GRAPH = 32  # prompt graphs below this collapse prefill on slow cards
+AUTO_CONTEXTS = (16384, 8192, 4096, 2048)
 ALLOCATION_ERROR = re.compile(
     r"out[\s_]*of[\s_]*(?:(?:device|host)[\s_]*)?memory|(?:could not|failed to) allocat|"
     r"allocat\w*(?: of size [^\r\n]+)? failed|GPU budget exceeded",
@@ -87,13 +94,13 @@ def download(directory, checkpoint):
     return target
 
 
-def launch_args(args, device, model, placement, cache=0):
-    microbatch = args.ubatch_size or (1 if placement == "stream" and cache < 192 else 4)
+def launch_args(args, device, model, placement, cache=0, microbatch=None, slots=1, ctx=None):
+    microbatch = microbatch or args.ubatch_size or 4
     cmd = [str(args.binary), "--model", str(model), "--alias", args.alias, "--host", args.host,
            "--port", str(args.port), "--device", device.name, "--split-mode", "none", "--gpu-layers", "all",
-           "--no-repack", "--no-op-offload", "--load-mode", "mmap", "--ctx-size", str(args.ctx_size),
-           "--parallel", "1", "--batch-size", "16", "--ubatch-size", str(microbatch), "--fit", "off",
-           "--no-warmup", "--cache-ram", "0", "--no-cache-idle-slots", "--ctx-checkpoints", "0"]
+           "--no-repack", "--no-op-offload", "--load-mode", "mmap", "--ctx-size", str(ctx or args.ctx_size),
+           "--parallel", str(slots), "--batch-size", str(max(16, microbatch)), "--ubatch-size", str(microbatch),
+           "--fit", "off", "--no-warmup", "--cache-ram", "0", "--no-cache-idle-slots", "--ctx-checkpoints", "0"]
     env = os.environ.copy()
     for name in ("LLAMA_SERVER_ROUTER_PORT", "LLAMA_SERVER_CHILD_ROLE", "LINGLOOP_STRICT_EXPERTS"):
         env.pop(name, None)
@@ -120,6 +127,30 @@ def budget_for(args, device, native_free):
     return min(budget, args.vram_mib) if args.vram_mib is not None else budget
 
 
+def stream_graph_limit(cache):
+    # Strict expert streaming must hold every expert a prompt graph routes at once in GPU banks.
+    if cache >= 384:
+        return 32
+    return 4 if cache >= 192 else 1
+
+
+def ubatch_options(args, placement, cache, ctx):
+    if args.ubatch_size:
+        return (args.ubatch_size,)
+    ceiling = 512 if placement != "stream" else stream_graph_limit(cache)
+    ladder = UBATCH_LADDER if placement != "stream" else STREAM_LADDER
+    return tuple(value for value in ladder if value <= min(ceiling, ctx)) or (1,)
+
+
+def auto_slots(args, device, headroom, context_mib):
+    if args.parallel is not None:
+        return args.parallel
+    if context_mib <= 0 or headroom < context_mib:
+        return 1
+    limit = 2 if device.unified else MAX_AUTO_SLOTS
+    return max(1, min(limit, 1 + headroom // context_mib))
+
+
 def server_plans(args, device):
     if args.model:
         models = [args.model.expanduser().resolve()]
@@ -141,24 +172,45 @@ def server_plans(args, device):
         if not path.is_file():
             download(path.parent, MODELS_BY_FILENAME[path.name])
 
-    def probe(model, placement, cache=0):
-        cmd, env = launch_args(args, device, model, placement, cache)
+    def probe(model, placement, cache=0, microbatch=None, ctx=None, slots=1, report=True):
+        cmd, env = launch_args(args, device, model, placement, cache, microbatch, slots, ctx)
         host_weight_limit = None
         if placement == "resident":
             host_weight_limit = 0
         elif placement == "resident-experts":
             host_weight_limit = BF16_OUTPUT_MIB
         try:
-            required, native_free = measure(cmd, env, device, host_weight_limit)
+            required, native_free, context = measure(cmd, env, device, host_weight_limit)
         except PlanError as exc:
-            print(f"LingLoop skipped {model.name} {placement}: {exc}", file=sys.stderr, flush=True)
-            return None, None
+            if report:
+                print(f"LingLoop skipped {model.name} {placement}: {exc}", file=sys.stderr, flush=True)
+            return None, 0, 0, None
         budget = budget_for(args, device, native_free)
         if required > budget:
-            print(f"LingLoop skipped {model.name} {placement} ({cache} MiB cache): "
-                  f"needs {required} MiB including reserve, {budget} MiB available", file=sys.stderr, flush=True)
-            return None, None
-        return (cmd + ["--lingloop-vram-mib", str(budget)], env, model, placement, cache, required, budget), budget - required
+            if report:
+                print(f"LingLoop skipped {model.name} {placement} ({cache} MiB cache): "
+                      f"needs {required} MiB including reserve, {budget} MiB available", file=sys.stderr, flush=True)
+            return None, 0, 0, required - budget
+        plan = (cmd + ["--lingloop-vram-mib", str(budget)], env, model, placement, cache, required, budget)
+        return plan, budget - required, context, 0
+
+    def fit(model, placement, cache=0, ctx=None):
+        # Widest measured prompt graph, then the widest slot count the headroom allows.
+        ctx = ctx or args.ctx_size
+        for index, microbatch in enumerate(ubatch_options(args, placement, cache, ctx)):
+            plan, headroom, context, over_budget = probe(model, placement, cache, microbatch, ctx, report=index == 0)
+            if plan:
+                slots = auto_slots(args, device, headroom, context)
+                if slots > 1:
+                    wider, wider_headroom, _, _ = probe(
+                        model, placement, cache, microbatch, ctx, slots, report=False)
+                    if wider:
+                        return wider, wider_headroom, microbatch, ctx
+                return plan, headroom, microbatch, ctx
+            if over_budget and over_budget > GRAPH_BUFFER_STEP_MIB:
+                # The checkpoint itself does not fit. A smaller prompt graph will not help.
+                break
+        return None, 0, 0, ctx
 
     if args.placement != "stream":
         placements = ("resident", "resident-experts") if args.placement == "auto" else ("resident",)
@@ -167,7 +219,7 @@ def server_plans(args, device):
                 if placement == "resident-experts" and model.name not in MODELS_BY_FILENAME:
                     continue
                 ensure_model(model)
-                plan, _ = probe(model, placement)
+                plan, *_ = fit(model, placement)
                 if plan:
                     yield plan
     if args.placement != "resident":
@@ -179,16 +231,37 @@ def server_plans(args, device):
             caches = (args.expert_cache_mib,)
         else:
             caches = (320, 192, 128, 96, 64, 48, 32)
-        for cache in caches:
-            plan, headroom = probe(model, "stream", cache)
-            if plan and cache == 320 and args.expert_cache_mib is None and not device.unified:
-                larger_cache = min(3072, (cache + headroom - 64) // 64 * 64)
-                if larger_cache > cache:
-                    larger_plan, _ = probe(model, "stream", larger_cache)
-                    if larger_plan:
-                        yield larger_plan
-            if plan:
-                yield plan
+
+        def stream_fit(ctx):
+            for cache in caches:
+                plan, headroom, graph, _ = fit(model, "stream", cache, ctx)
+                if not plan:
+                    continue
+                if args.expert_cache_mib is None and not device.unified:
+                    # Spend spare memory on a bigger expert cache, never at the cost of the prompt graph.
+                    larger_cache = min(3072, (cache + headroom - 64) // 64 * 64)
+                    if larger_cache > cache:
+                        larger, larger_headroom, larger_graph, _ = fit(model, "stream", larger_cache, ctx)
+                        if larger and larger_graph >= graph:
+                            plan, headroom, graph = larger, larger_headroom, larger_graph
+                return plan, headroom, graph, ctx
+            return None, 0, 0, ctx
+
+        plan, headroom, graph, ctx = stream_fit(args.ctx_size)
+        if plan and graph < MIN_USEFUL_GRAPH and not args.ctx_explicit:
+            # A prompt graph this narrow collapses prefill. Less context buys a wider expert cache.
+            for smaller in AUTO_CONTEXTS:
+                if smaller >= ctx:
+                    continue
+                candidate, candidate_headroom, candidate_graph, candidate_ctx = stream_fit(smaller)
+                if candidate and candidate_graph > graph:
+                    print(f"LingLoop shrank the context to {candidate_ctx} tokens on {device.name} to fit a "
+                          f"{candidate_graph}-token prompt graph", flush=True)
+                    plan, headroom, graph, ctx = candidate, candidate_headroom, candidate_graph, candidate_ctx
+                if graph >= MIN_USEFUL_GRAPH:
+                    break
+        if plan:
+            yield plan
 
 
 def run_server(cmd, env):
@@ -243,9 +316,9 @@ def is_apple_silicon():
 
 
 def selected_backend(args):
+    gguf_keys = ("model", "placement", "expert_cache_mib", "ubatch_size", "parallel", "vram_mib", "threads")
     gguf_options = args.device is not None or args.binary is not None or args.quant != "auto" or any(
-        getattr(args, key, None) is not None for key in ("model", "placement", "expert_cache_mib", "ubatch_size",
-                                                        "vram_mib", "threads")
+        getattr(args, key, None) is not None for key in gguf_keys
     )
     if args.mlx_revision and not args.mlx_model:
         raise ValueError("--mlx-revision requires --mlx-model")
@@ -313,11 +386,15 @@ def main():
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8080)
     serve.add_argument("--alias", default="lingloop")
-    serve.add_argument("--ctx-size", "--n_ctx_slot", type=int, help="tokens shared by input and output (default 32768)")
+    serve.add_argument("--ctx-size", "--n_ctx_slot", type=int,
+                      help="tokens shared by input and output (default 32768, auto-shrunk on small GPUs)")
     serve.add_argument("--experiment", action="store_true", help="use a 2048-token context for quick tests")
     serve.add_argument("--placement", choices=["auto", "resident", "stream"], help="weight placement (default: auto)")
     serve.add_argument("--expert-cache-mib", type=int, help="set an explicit streaming expert cache size")
-    serve.add_argument("--ubatch-size", type=int, choices=[1, 2, 4, 8], help="prompt tokens per GPU graph")
+    serve.add_argument("--ubatch-size", type=int, choices=UBATCH_CHOICES,
+                      help="prompt tokens per GPU graph (default: widest that fits)")
+    serve.add_argument("--parallel", type=int, choices=range(1, 9),
+                      help="request slots on the selected GPU (default: widest that fits)")
     serve.add_argument("--verbose", action="store_true", help="show backend allocations and cache statistics")
     serve.add_argument("--vram-mib", type=int, help="cap the detected GPU budget, including a 256 MiB reserve")
     serve.add_argument("--threads", type=int, help="host inference threads")
@@ -337,6 +414,7 @@ def main():
     args.binary = (args.binary or BINARY).expanduser().resolve()
     args.model_dir = args.model_dir.expanduser().resolve()
     if args.command == "serve":
+        args.ctx_explicit = args.ctx_size is not None or args.experiment
         if args.ctx_size is None:
             args.ctx_size = 2048 if args.experiment else 32768
         if not 0 < args.port <= 65535 or args.ctx_size < 32:
@@ -379,8 +457,10 @@ def main():
     args.placement = args.placement or ("stream" if args.expert_cache_mib is not None else "auto")
     device = select_device(args.binary, args.device)
     for cmd, env, model, placement, cache, required, budget in server_plans(args, device):
+        graph, slots, ctx = (cmd[cmd.index(flag) + 1] for flag in ("--ubatch-size", "--parallel", "--ctx-size"))
         print(f"LingLoop selected {model.name} on {device.name} ({device.description}): {placement}, "
-              f"context {args.ctx_size}, cache {cache} MiB, {required}/{budget} MiB including reserve", flush=True)
+              f"context {ctx}, cache {cache} MiB, {required}/{budget} MiB including reserve, "
+              f"prompt graph {graph}, slots {slots}", flush=True)
         if args.plan_only:
             return 0
         status, retry = run_server(cmd, env)

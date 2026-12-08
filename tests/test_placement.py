@@ -28,8 +28,9 @@ class PlacementTests(unittest.TestCase):
             (directory / checkpoint.filename).touch()
         self.args = argparse.Namespace(
             binary=directory / "llama-server", model=None, model_dir=directory, quant="auto", offline=True,
-            placement="auto", expert_cache_mib=None, vram_mib=None, ubatch_size=None, ctx_size=32768,
-            alias="lingloop", host="127.0.0.1", port=8080, threads=None, verbose=False,
+            placement="auto", expert_cache_mib=None, vram_mib=None, ubatch_size=None, parallel=None,
+            ctx_size=32768, ctx_explicit=True, alias="lingloop", host="127.0.0.1", port=8080,
+            threads=None, verbose=False,
         )
 
     def plan(self, device, measurement):
@@ -38,7 +39,7 @@ class PlacementTests(unittest.TestCase):
 
     def test_amd_prefers_iq3_and_full_residency(self):
         device = Device("Vulkan0", "Radeon", 8192, 5200)
-        command, env, model, placement, cache, *_ = self.plan(device, lambda *_: (4800, 7200))
+        command, env, model, placement, cache, *_ = self.plan(device, lambda *_: (4800, 7200, 400))
         self.assertEqual((model.name, placement, cache), (MODELS["iq3"].filename, "resident", 0))
         self.assertIn(r"^token_embd\.weight$=Vulkan0", command)
         self.assertNotIn("LINGLOOP_STRICT_EXPERTS", env)
@@ -48,8 +49,8 @@ class PlacementTests(unittest.TestCase):
 
         def measurement(command, *_):
             if "--moe-cache-mib" not in command:
-                return 4500, 3000
-            return 700 + int(command[command.index("--moe-cache-mib") + 1]), 3000
+                return 4500, 3000, 25
+            return 700 + int(command[command.index("--moe-cache-mib") + 1]), 3000, 25
 
         command, env, model, placement, cache, needed, budget = self.plan(device, measurement)
         self.assertEqual((model.name, placement), (MODELS["iq3"].filename, "stream"))
@@ -57,6 +58,73 @@ class PlacementTests(unittest.TestCase):
         self.assertLessEqual(needed, budget)
         self.assertIn("--cpu-moe", command)
         self.assertEqual(env["LINGLOOP_STRICT_EXPERTS"], "1")
+
+    def test_microbatch_and_slots_widen_to_the_measured_headroom(self):
+        device = Device("Vulkan0", "Radeon", 8192, 5200)
+
+        def measurement(command, *_):
+            slots = int(command[command.index("--parallel") + 1])
+            return 4140 + 24 * slots, 7200, 24 * slots
+
+        command, env, model, placement, cache, needed, budget = self.plan(device, measurement)
+        self.assertEqual(int(command[command.index("--ubatch-size") + 1]), 512)
+        self.assertEqual(int(command[command.index("--batch-size") + 1]), 512)
+        self.assertEqual(int(command[command.index("--parallel") + 1]), 4)
+        self.assertLessEqual(needed, budget)
+
+    def test_microbatch_falls_back_when_graph_buffers_do_not_fit(self):
+        device = Device("Vulkan0", "Radeon", 4096, 1500)
+
+        def measurement(command, *_):
+            if int(command[command.index("--ubatch-size") + 1]) > 64:
+                raise PlanError("compute buffers exceed device memory")
+            return 1180, 1500, 25
+
+        command, env, model, placement, cache, needed, budget = self.plan(device, measurement)
+        self.assertEqual(int(command[command.index("--ubatch-size") + 1]), 64)
+        self.assertLessEqual(needed, budget)
+
+    def test_stream_on_a_small_card_shrinks_the_context_for_a_wider_graph(self):
+        self.args.ctx_explicit = False
+        device = Device("CUDA0", "T400", 4096, 1250)
+
+        def measurement(command, *_):
+            if "--moe-cache-mib" not in command:
+                return 4500, 3000, 25
+            cache = int(command[command.index("--moe-cache-mib") + 1])
+            graph = int(command[command.index("--ubatch-size") + 1])
+            ctx = int(command[command.index("--ctx-size") + 1])
+            if cache < 384 and graph > 4:
+                raise PlanError("no bank can serve this microbatch")
+            if cache >= 384 and graph > 32:
+                raise PlanError("no bank can serve this microbatch")
+            state = ctx // 128
+            return 700 + cache + state, 3000, state
+
+        command, env, model, placement, cache, needed, budget = self.plan(device, measurement)
+        self.assertEqual(placement, "stream")
+        self.assertEqual(int(command[command.index("--ctx-size") + 1]), 8192)
+        self.assertEqual(int(command[command.index("--moe-cache-mib") + 1]), 384)
+        self.assertEqual(int(command[command.index("--ubatch-size") + 1]), 32)
+        self.assertLessEqual(needed, budget)
+
+    def test_small_stream_cache_keeps_a_single_token_microbatch(self):
+        self.args.placement = "stream"
+        self.args.expert_cache_mib = 96
+        device = Device("CUDA0", "T400", 4096, 1250)
+        command, env, model, placement, cache, *_ = self.plan(
+            device, lambda *_: (700 + 96, 3000, 25))
+        self.assertEqual((placement, cache), ("stream", 96))
+        self.assertEqual(int(command[command.index("--ubatch-size") + 1]), 1)
+        self.assertEqual(int(command[command.index("--batch-size") + 1]), 16)
+
+    def test_explicit_microbatch_and_slots_skip_the_search(self):
+        self.args.ubatch_size = 8
+        self.args.parallel = 2
+        device = Device("Vulkan1", "Radeon", 8192, 5200)
+        command, env, model, placement, cache, *_ = self.plan(device, lambda *_: (4300, 7200, 24))
+        self.assertEqual(int(command[command.index("--ubatch-size") + 1]), 8)
+        self.assertEqual(int(command[command.index("--parallel") + 1]), 2)
 
     def test_apple_silicon_uses_physical_memory_for_quantization(self):
         device = Device("MTL0", "Apple GPU", 11000, 11000)
@@ -88,7 +156,7 @@ class PlacementTests(unittest.TestCase):
         with patch("scripts.placement.subprocess.run", return_value=response):
             with self.assertRaises(PlanError):
                 measure(["server"], {}, device, 0)
-            self.assertEqual(measure(["server"], {}, device, 461), (4359, 7250))
+            self.assertEqual(measure(["server"], {}, device, 461), (4359, 7250, 400))
 
     def test_download_publishes_only_verified_data(self):
         contents = b"GGUF test checkpoint"

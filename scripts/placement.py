@@ -111,6 +111,7 @@ def measure(cmd, env, device, host_weight_limit_mib):
         row = rows[0]
         required = sum(row[key] for key in ("model", "context", "compute"))
         budget = row["free"] // MIB if row["total"] > 0 else device.free_mib
-        return (required + MIB - 1) // MIB + RESERVE_MIB, budget
+        context = (row["context"] + MIB - 1) // MIB
+        return (required + MIB - 1) // MIB + RESERVE_MIB, budget, context
     detail = result.stderr.strip().splitlines()
     raise PlanError(detail[-1] if detail else f"No memory measurement returned ({result.returncode})")
