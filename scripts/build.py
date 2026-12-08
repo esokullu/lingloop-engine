@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".build-cache"
 REV = "a9cbbc9507f222b763994cb8f61ae482772b89c4"
 SHA256 = "5fe80899f1139815f88c080620799c6c26fdb4604f50a812ef68caf78052259f"
-PATCHES = ["01-lingloop.patch", "02-stream-experts.patch", "03-memory.patch"]
+PATCHES = ["01-lingloop.patch", "02-stream-experts.patch", "03-memory.patch", "04-lingloop2-lingdt.patch"]
 
 
 def run(*args, cwd=None):

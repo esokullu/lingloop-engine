@@ -1,0 +1,986 @@
+diff --git a/common/common.cpp b/common/common.cpp
+index b009d46..70190b0 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1162,6 +1162,7 @@ static const std::map<common_decision_type, std::string> COMMON_DECISION_TYPE_NA
+     { COMMON_DECISION_TYPE_CLEF,           "clef"          },
+     { COMMON_DECISION_TYPE_PPLX_DECIDER,   "pplx-decider"  },
+     { COMMON_DECISION_TYPE_VLLM_DECISION2, "vllm-decision2" },
++    { COMMON_DECISION_TYPE_LINGDT,         "lingdt"         },
+     { COMMON_DECISION_TYPE_VLLM_D3,        "vllm-d3"        },
+     { COMMON_DECISION_TYPE_LFM2_D1,        "lfm2-d1"       },
+     { COMMON_DECISION_TYPE_LFM2_D1_OMNI,   "lfm2-d1-omni"  },
+@@ -1299,7 +1300,7 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+     // minicpm-ocr-jev reads its class scores from the pooled output, the pooling type is the one of the GGUF
+     if (decision_type == COMMON_DECISION_TYPE_LAYA || decision_type == COMMON_DECISION_TYPE_KEV || decision_type == COMMON_DECISION_TYPE_CLEF ||
+         decision_type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || decision_type == COMMON_DECISION_TYPE_VLLM_DECISION2 ||
+-        decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
++        decision_type == COMMON_DECISION_TYPE_LINGDT || decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
+         const auto pooling_type = decision_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV ? LLAMA_POOLING_TYPE_UNSPECIFIED : LLAMA_POOLING_TYPE_NONE;
+ 
+         params.embedding    = true;
+diff --git a/common/common.h b/common/common.h
+index 22724e8..a7c9901 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -993,6 +993,7 @@ enum common_decision_type {
+     COMMON_DECISION_TYPE_CLEF,    // all questions in one prompt, score of option i read from the embeddings output at row i
+     COMMON_DECISION_TYPE_PPLX_DECIDER, // same as openjev, label codes of 1 or 2 letters
+     COMMON_DECISION_TYPE_VLLM_DECISION2, // score of each option read from the embeddings output, the options of a question are marked in the batch
++    COMMON_DECISION_TYPE_LINGDT,         // LingDT pointer head (<key(h_opt), query(h_decide)> / sqrt(D))
+     COMMON_DECISION_TYPE_VLLM_D3, // same as pplx-decider, non-causal attention
+     COMMON_DECISION_TYPE_LFM2_D1, // same as openjev, the labels depend on the question type
+     COMMON_DECISION_TYPE_LFM2_D1_OMNI, // same as laya, other prompt layout
+diff --git a/conversion/__init__.py b/conversion/__init__.py
+index 7ee19d4..4d3e424 100644
+--- a/conversion/__init__.py
++++ b/conversion/__init__.py
+@@ -33,6 +33,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
+     "BailingMoeV2ForCausalLM": "bailingmoe",
+     "LoopedBailingMoeV2ForCausalLM": "bailingmoe",
+     "BailingMoeV3ForCausalLM": "bailingmoe3",
++    "LoopedBailingMoeV3ForCausalLM": "bailingmoe3",
+     "BailingMoeV3VLForConditionalGeneration": "bailingmoe3",
+     "BambaForCausalLM": "granite",
+     "BertForMaskedLM": "bert",
+diff --git a/conversion/bailingmoe3.py b/conversion/bailingmoe3.py
+index 36b9315..06fe926 100644
+--- a/conversion/bailingmoe3.py
++++ b/conversion/bailingmoe3.py
+@@ -195,6 +195,98 @@ class BailingMoeV3Model(TextModel):
+                 raise ValueError(f"Unprocessed experts: {experts}")
+ 
+ 
++@ModelBase.register("LoopedBailingMoeV3ForCausalLM")
++@ModelBase.example("webbrain-one/WebBrain-LingLoop-8B-A1.3B")
++class LoopedBailingMoeV3Model(BailingMoeV3Model):
++    model_arch = gguf.MODEL_ARCH.BAILINGMOE3_LOOP
++    supports_mtp_export = False
++
++    def __init__(self, *args, **kwargs):
++        super().__init__(*args, **kwargs)
++        if self.hparams.get("num_nextn_predict_layers", 0):
++            raise ValueError("LoopedBailingMoeV3 does not support NextN layers")
++        self.core_start = int(self.hparams["loop_core_start"])
++        self.core_end   = int(self.hparams["loop_core_end"])
++        self.num_passes = int(self.hparams["loop_num_passes"])
++        self.gate_rank  = int(self.hparams["loop_gate_rank"])
++        self._loop_queries: dict[int, dict[str, Tensor]] = {}
++
++    def get_tensors(self):
++        yield from super().get_tensors()
++        dh = self.dir_model / "decision_head.safetensors"
++        if dh.is_file():
++            from safetensors.torch import load_file
++            for name, data in load_file(dh).items():
++                yield "decision_head." + name, data
++
++    def set_vocab(self):
++        super().set_vocab()
++        if (self.dir_model / "decision_head.safetensors").is_file():
++            tmpl = (
++                "{% for q in questions %}"
++                "{{ state if state is string else state | tojson(separators=[',', ':']) }}"
++                "{{ q.instructions if q.instructions is string else q.instructions | tojson(separators=[',', ':']) }}"
++                "{% for o in q.options %}{{ sep }}<jev_option>{{ sep }}{{ mark_option }}"
++                "{% set d = o.description %}"
++                "{% if q.type == 'noul' and d is none %}{% set d = 'Yes / true' if o.key == 'true' else 'No / false' %}{% endif %}"
++                "{{ o.key if d is none else (o.key ~ ': ' ~ d) }}"
++                "</jev_option>{% endfor %}"
++                "{{ sep }}{{ mark_question }}<single_decide>"
++                "{% endfor %}"
++            )
++            self.gguf_writer.add_chat_template([{"name": "systemone", "template": tmpl}])
++
++    def set_gguf_parameters(self):
++        super().set_gguf_parameters()
++        self.gguf_writer.add_loop_start(self.core_start)
++        self.gguf_writer.add_loop_end(self.core_end)
++        self.gguf_writer.add_loop_count(self.num_passes)
++        self.gguf_writer.add_loop_gate_rank(self.gate_rank)
++        if (self.dir_model / "decision_head.safetensors").is_file():
++            self.gguf_writer.add_decision_type(gguf.DecisionType.LINGDT)
++
++    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
++        if new_name.startswith("decision.") or new_name.endswith(("loop_msg_query.weight", "_ctrl_down.weight", "_ctrl_gain.weight", "_ctrl_forget.weight")):
++            return gguf.GGMLQuantizationType.F32
++        return super().tensor_force_quant(name, new_name, bid, n_dims)
++
++    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
++        if name.startswith("decision_head."):
++            sub = name[len("decision_head."):]
++            yield f"decision.{sub}", data_torch.float()
++            return
++        if name.startswith("loop_adapter."):
++            parts = name.split(".")
++            kind = parts[1]
++            idx = int(parts[2])
++            phys_bid = self.core_start + idx
++
++            if kind in ("attn_readers", "mlp_readers") and parts[3] == "q":
++                site = "attn" if kind == "attn_readers" else "mlp"
++                entry = self._loop_queries.setdefault(idx, {})
++                entry[site] = data_torch.float()
++                if "attn" in entry and "mlp" in entry:
++                    stacked = torch.stack([entry["attn"], entry["mlp"]], dim=0)
++                    yield self.format_tensor_name(gguf.MODEL_TENSOR.LOOP_MSG_QUERY, phys_bid, ".weight"), stacked
++                return
++
++            gate_map = {
++                ("attn_gates", "w_down"):   gguf.MODEL_TENSOR.LOOP_ATTN_CTRL_DOWN,
++                ("attn_gates", "w_gain"):   gguf.MODEL_TENSOR.LOOP_ATTN_CTRL_GAIN,
++                ("attn_gates", "w_forget"): gguf.MODEL_TENSOR.LOOP_ATTN_CTRL_FORGET,
++                ("mlp_gates",  "w_down"):   gguf.MODEL_TENSOR.LOOP_FFN_CTRL_DOWN,
++                ("mlp_gates",  "w_gain"):   gguf.MODEL_TENSOR.LOOP_FFN_CTRL_GAIN,
++                ("mlp_gates",  "w_forget"): gguf.MODEL_TENSOR.LOOP_FFN_CTRL_FORGET,
++            }
++            if (kind, parts[3]) in gate_map:
++                yield self.format_tensor_name(gate_map[(kind, parts[3])], phys_bid, ".weight"), data_torch.float()
++                return
++
++            raise ValueError(f"Unrecognized loop_adapter tensor: {name}")
++
++        yield from super().modify_tensors(data_torch, name, bid)
++
++
+ @ModelBase.register("BailingMoeV3VLForConditionalGeneration")
+ @ModelBase.example("inclusionAI/Ling-3.0-flash-VL")
+ class BailingMoeV3VLModel(BailingMoeV3Model):
+diff --git a/gguf-py/gguf/constants.py b/gguf-py/gguf/constants.py
+index c416127..a21cbf4 100644
+--- a/gguf-py/gguf/constants.py
++++ b/gguf-py/gguf/constants.py
+@@ -730,6 +730,7 @@ class MODEL_ARCH(IntEnum):
+     BAILINGMOE2      = auto()
+     BAILINGMOE2_LOOP = auto()
+     BAILINGMOE3      = auto()
++    BAILINGMOE3_LOOP = auto()
+     DOTS1            = auto()
+     DOTS3NOTE        = auto()
+     ARCEE            = auto()
+@@ -1764,6 +1765,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
+     MODEL_ARCH.BAILINGMOE2:      "bailingmoe2",
+     MODEL_ARCH.BAILINGMOE2_LOOP: "bailingmoe2_loop",
+     MODEL_ARCH.BAILINGMOE3:      "bailingmoe3",
++    MODEL_ARCH.BAILINGMOE3_LOOP: "bailingmoe3_loop",
+     MODEL_ARCH.DOTS1:            "dots1",
+     MODEL_ARCH.DOTS3NOTE:        "dots3note",
+     MODEL_ARCH.ARCEE:            "arcee",
+@@ -5811,6 +5813,53 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
+         MODEL_TENSOR.NEXTN_HNORM,
+         MODEL_TENSOR.LAYER_OUT_NORM,
+     ],
++    MODEL_ARCH.BAILINGMOE3_LOOP: [
++        MODEL_TENSOR.TOKEN_EMBD,
++        MODEL_TENSOR.OUTPUT_NORM,
++        MODEL_TENSOR.OUTPUT,
++        MODEL_TENSOR.ATTN_NORM,
++        MODEL_TENSOR.ATTN_Q,
++        MODEL_TENSOR.ATTN_Q_A,
++        MODEL_TENSOR.ATTN_Q_B,
++        MODEL_TENSOR.ATTN_Q_A_NORM,
++        MODEL_TENSOR.ATTN_K,
++        MODEL_TENSOR.ATTN_V,
++        MODEL_TENSOR.ATTN_OUT,
++        MODEL_TENSOR.ATTN_GATE,
++        MODEL_TENSOR.ATTN_KV_A_MQA,
++        MODEL_TENSOR.ATTN_KV_B,
++        MODEL_TENSOR.ATTN_K_B,
++        MODEL_TENSOR.ATTN_V_B,
++        MODEL_TENSOR.ATTN_KV_A_NORM,
++        MODEL_TENSOR.FFN_NORM,
++        MODEL_TENSOR.FFN_GATE,
++        MODEL_TENSOR.FFN_DOWN,
++        MODEL_TENSOR.FFN_UP,
++        MODEL_TENSOR.FFN_GATE_INP,
++        MODEL_TENSOR.FFN_GATE_EXP,
++        MODEL_TENSOR.FFN_DOWN_EXP,
++        MODEL_TENSOR.FFN_UP_EXP,
++        MODEL_TENSOR.FFN_GATE_SHEXP,
++        MODEL_TENSOR.FFN_DOWN_SHEXP,
++        MODEL_TENSOR.FFN_UP_SHEXP,
++        MODEL_TENSOR.FFN_EXP_PROBS_B,
++        MODEL_TENSOR.SSM_CONV1D_Q,
++        MODEL_TENSOR.SSM_CONV1D_K,
++        MODEL_TENSOR.SSM_CONV1D_V,
++        MODEL_TENSOR.SSM_F_A,
++        MODEL_TENSOR.SSM_BETA,
++        MODEL_TENSOR.SSM_A,
++        MODEL_TENSOR.SSM_G_A,
++        MODEL_TENSOR.SSM_DT,
++        MODEL_TENSOR.SSM_NORM,
++        MODEL_TENSOR.LOOP_MSG_QUERY,
++        MODEL_TENSOR.LOOP_ATTN_CTRL_DOWN,
++        MODEL_TENSOR.LOOP_ATTN_CTRL_GAIN,
++        MODEL_TENSOR.LOOP_ATTN_CTRL_FORGET,
++        MODEL_TENSOR.LOOP_FFN_CTRL_DOWN,
++        MODEL_TENSOR.LOOP_FFN_CTRL_GAIN,
++        MODEL_TENSOR.LOOP_FFN_CTRL_FORGET,
++    ],
+     MODEL_ARCH.DOTS1: [
+         MODEL_TENSOR.TOKEN_EMBD,
+         MODEL_TENSOR.OUTPUT_NORM,
+@@ -7654,7 +7703,8 @@ class DecisionType:
+     NIMBLE  = "nimble"   # same as openjev, the prompt lists all the questions of the request
+     CLEF    = "clef"     # joint head over all questions, one score per option
+     PPLX_DECIDER = "pplx-decider"  # same as openjev, label codes of 1 or 2 letters
+-    VLLM_DECISION2 = "vllm-decision2"  # head over the end token of each option and the last token, one score per option
++    VLLM_DECISION2 = "vllm-decision2"
++    LINGDT = "lingdt"  # head over the end token of each option and the last token, one score per option
+     VLLM_D3 = "vllm-d3"  # same as pplx-decider, non-causal attention
+     LFM2_D1 = "lfm2-d1"  # same as openjev, the labels depend on the question type
+     LFM2_D1_OMNI = "lfm2-d1-omni"  # same head as laya on a bidirectional LFM2 trunk, other prompt layout
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index 926497c..2029889 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -123,6 +123,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
+     { LLM_ARCH_BAILINGMOE2,      "bailingmoe2"      },
+     { LLM_ARCH_BAILINGMOE2_LOOP, "bailingmoe2_loop" },
+     { LLM_ARCH_BAILINGMOE3,      "bailingmoe3"      },
++    { LLM_ARCH_BAILINGMOE3_LOOP, "bailingmoe3_loop" },
+     { LLM_ARCH_DOTS1,            "dots1"            },
+     { LLM_ARCH_DOTS3NOTE,        "dots3note"        },
+     { LLM_ARCH_ARCEE,            "arcee"            },
+@@ -1507,6 +1508,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
+         case LLM_ARCH_QWEN3NEXT:
+         case LLM_ARCH_KIMI_LINEAR:
+         case LLM_ARCH_BAILINGMOE3:
++        case LLM_ARCH_BAILINGMOE3_LOOP:
+         case LLM_ARCH_KIMI_K3:
+         case LLM_ARCH_KIMI_K31:
+         case LLM_ARCH_RAON1_MINI:
+@@ -1557,6 +1559,7 @@ bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
+         case LLM_ARCH_LFM2MOE:
+         case LLM_ARCH_LFM3:
+         case LLM_ARCH_BAILINGMOE3:
++        case LLM_ARCH_BAILINGMOE3_LOOP:
+         case LLM_ARCH_INKLING2:
+         case LLM_ARCH_INKLING2_LOOP:
+             return true;
+@@ -1626,6 +1629,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_LAGUNA: // [TAG_MOE_AMAX_SCALE]
+         case LLM_ARCH_KIMI_LINEAR:
+         case LLM_ARCH_BAILINGMOE3:
++        case LLM_ARCH_BAILINGMOE3_LOOP:
+         case LLM_ARCH_KIMI_K3:
+         case LLM_ARCH_KIMI_K31:
+         case LLM_ARCH_RAON1_MINI:
+@@ -1659,6 +1663,7 @@ bool llama_arch_supports_save(llm_arch arch) {
+         case LLM_ARCH_STEP35:
+         case LLM_ARCH_CLEF: // the head tensors are not saved
+         case LLM_ARCH_BAILINGMOE2_LOOP:
++        case LLM_ARCH_BAILINGMOE3_LOOP:
+         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
+         case LLM_ARCH_VLLM_DECISION2:
+             return false;
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index 7016aa8..70fbaec 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -127,6 +127,7 @@ enum llm_arch {
+     LLM_ARCH_BAILINGMOE2,
+     LLM_ARCH_BAILINGMOE2_LOOP,
+     LLM_ARCH_BAILINGMOE3,
++    LLM_ARCH_BAILINGMOE3_LOOP,
+     LLM_ARCH_DOTS1,
+     LLM_ARCH_DOTS3NOTE,
+     LLM_ARCH_ARCEE,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 09edd16..968623c 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3163,7 +3163,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+ 
+     // Later loop passes can select different experts from the same device copy.
+     // TODO: copy only the experts needed by each pass (see #32807 and #32809).
+-    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP || lctx->model.arch == LLM_ARCH_BAILINGMOE2_LOOP) {
++    if (lctx->model.arch == LLM_ARCH_INKLING2_LOOP || lctx->model.arch == LLM_ARCH_BAILINGMOE2_LOOP || lctx->model.arch == LLM_ARCH_BAILINGMOE3_LOOP) {
+         return false;
+     }
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index d1afda5..fa2cd44 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -295,6 +295,8 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
+             return new llama_model_bailingmoe2_loop(params);
+         case LLM_ARCH_BAILINGMOE3:
+             return new llama_model_bailingmoe3(params);
++        case LLM_ARCH_BAILINGMOE3_LOOP:
++            return new llama_model_bailingmoe3_loop(params);
+         case LLM_ARCH_SEED_OSS:
+             return new llama_model_seed_oss(params);
+         case LLM_ARCH_DOTS1:
+@@ -565,7 +567,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     };
+ 
+     auto get_tensor_config = [&]() -> tensor_config {
+-        if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16 || ud->model->arch == LLM_ARCH_BAILINGMOE2_LOOP) {
++        if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16 || ud->model->arch == LLM_ARCH_BAILINGMOE2_LOOP || ud->model->arch == LLM_ARCH_BAILINGMOE3_LOOP) {
+             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
+             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+         }
+@@ -2827,7 +2829,7 @@ void llama_model::print_info() const {
+             LLAMA_LOG_INFO("%s: expert_weights_norm   = %d\n",     __func__, hparams.expert_weights_norm);
+         }
+ 
+-        if (arch == LLM_ARCH_BAILINGMOE2 || arch == LLM_ARCH_BAILINGMOE2_LOOP || arch == LLM_ARCH_BAILINGMOE3) {
++        if (arch == LLM_ARCH_BAILINGMOE2 || arch == LLM_ARCH_BAILINGMOE2_LOOP || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_BAILINGMOE3_LOOP) {
+             LLAMA_LOG_INFO("%s: n_layer_dense_lead    = %d\n",     __func__, hparams.n_layer_dense_lead);
+             LLAMA_LOG_INFO("%s: n_ff_exp              = %d\n",     __func__, hparams.n_ff_exp());
+             LLAMA_LOG_INFO("%s: n_ff_shexp            = %d\n",     __func__, hparams.n_ff_shexp);
+@@ -3829,6 +3831,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
+         case LLM_ARCH_TINY_VOCA:
+             return LLAMA_ROPE_TYPE_NORM;
+         case LLM_ARCH_BAILINGMOE3:
++        case LLM_ARCH_BAILINGMOE3_LOOP:
+             // VL files carry mrope sections; text-only files keep NORM rope
+             return model->hparams.use_mrope() ? LLAMA_ROPE_TYPE_MROPE : LLAMA_ROPE_TYPE_NORM;
+         // HY_V4 rotates consecutive pairs, matching the reference implementation
+diff --git a/src/llama-quant.cpp b/src/llama-quant.cpp
+index af1bd59..43e24c7 100644
+--- a/src/llama-quant.cpp
++++ b/src/llama-quant.cpp
+@@ -332,7 +332,7 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
+     }
+ 
+     // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
+-    if (arch == LLM_ARCH_BAILINGMOE2_LOOP) {
++    if (arch == LLM_ARCH_BAILINGMOE2_LOOP || arch == LLM_ARCH_BAILINGMOE3_LOOP) {
+         quantize &= name.find(".loop_") == std::string::npos;
+     }
+ 
+diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
+index 112ad92..13760f5 100644
+--- a/src/models/bailingmoe3.cpp
++++ b/src/models/bailingmoe3.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "models.h"
+ #include "llama-memory-recurrent.h"
+ 
+@@ -68,7 +69,10 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
+     const int trunk_flags = nf.trunk;
+     const int mtp_flags   = nf.mtp;
+ 
+-    for (int il = 0; il < n_layer; ++il) {
++    const int n_phys = n_layer_phys();
++    GGML_UNUSED(n_layer);
++
++    for (int il = 0; il < n_phys; ++il) {
+         auto & layer = layers[il];
+ 
+         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", il), { n_embd }, trunk_flags);
+@@ -119,7 +123,7 @@ void llama_model_bailingmoe3::load_arch_tensors(llama_model_loader & ml) {
+         }
+     }
+ 
+-    for (int il = n_layer; il < n_layer_all; ++il) {
++    for (int il = n_phys; il < n_phys + (int) hparams.n_layer_nextn; ++il) {
+         auto & layer = layers[il];
+         const int flags = mtp_flags;
+ 
+@@ -194,17 +198,62 @@ ggml_tensor * llama_model_bailingmoe3::graph::build_causal_conv1d(
+     return ggml_reshape_4d(ctx0, out, head_dim, n_head, n_seq_tokens, n_seqs);
+ }
+ 
+-llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+-    llm_build_delta_net_base(params) {
+-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+-    cb(inpL, "model.input_embed", -1);
++ggml_tensor * llama_model_bailingmoe3::graph::mix(
++        ggml_tensor * key_stack,
++        ggml_tensor * raw_stack_t,
++        ggml_tensor * query,
++        ggml_tensor ** out_weights) {
++    ggml_tensor * queries = n_tokens == 1 ? query :
++        ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
+ 
+-    auto * inp = build_inp_mem_hybrid_k();
+-    auto * inp_rs = inp->get_recr();
+-    auto * inp_attn = inp->get_attn();
++    ggml_tensor * scores = ggml_mul_mat(ctx0, key_stack, queries);
++    scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(float(n_embd)), 0.0f);
+ 
+-    ggml_tensor * inp_pos = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    if (out_weights != nullptr && *out_weights == nullptr) {
++        *out_weights = scores;
++    }
++
++    return ggml_mul_mat(ctx0, scores, raw_stack_t); // [LOOP_CTRL_COUNT, n_embd, n_tokens]
++}
++
++ggml_tensor * llama_model_bailingmoe3::graph::control(
++        ggml_tensor * cur,
++        ggml_tensor * message,
++        const loop_layer & loop,
++        int ctrl) {
++    ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
++    gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
++    gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
++
++    ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
++    ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
++
++    ggml_tensor * out = ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
++    static const int dbg_ctrl_want = []() {
++        const char * idx_s = getenv("LINGLOOP_CTRL_INDEX");
++        return idx_s != nullptr ? atoi(idx_s) : -1;
++    }();
++    if (dbg_control == nullptr && dbg_ctrl_want >= 0) {
++        if (dbg_ctrl_seen++ == dbg_ctrl_want) {
++            dbg_control = out;
++        }
++    }
++    return out;
++}
++
++ggml_tensor * llama_model_bailingmoe3::graph::build_layer(
++        int il,
++        int ip,
++        ggml_tensor * inpL,
++        ggml_tensor * inp_pos,
++        llm_graph_input_mem_hybrid_k * inp,
++        ggml_tensor * inp_out_ids,
++        bool apply_out_ids,
++        ggml_tensor * messages,
++        const loop_layer * loop) {
++    GGML_ASSERT(!messages == !loop);
++
++    const auto & layer = model.layers[il];
+ 
+     const int64_t n_head = hparams.n_head();
+     const int64_t head_dim = hparams.n_embd_head_kda;
+@@ -220,152 +269,178 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+     const int64_t kv_lora_rank = hparams.n_lora_kv;
+     const float kq_scale = 1.0f / sqrtf((float) qk_head_dim);
+ 
+-    GGML_ASSERT(n_seqs > 0);
+-    GGML_ASSERT(ubatch.equal_seqs());
+-    GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
++    auto message = [&](int ctrl) {
++        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
++    };
++
++    ggml_tensor * inpSA = inpL;
++    ggml_tensor * cur;
++
++    ggml_tensor * attn_in = (messages && loop) ? control(inpL, message(LOOP_CTRL_ATTN), *loop, LOOP_CTRL_ATTN) : inpL;
++    cur = build_norm(attn_in, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
++    cb(cur, "attn_norm", il);
++
++    if (hparams.is_recr(il)) {
++        auto * inp_rs = inp->get_recr();
++
++        const auto * mctx_cur = inp_rs->mctx;
++        ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
++        ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
++
++        ggml_tensor * q = build_causal_conv1d(
++                inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
++                d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
++        ggml_tensor * k = build_causal_conv1d(
++                inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
++                d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
++        ggml_tensor * v = build_causal_conv1d(
++                inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
++                d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
++
++        ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
++        gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
++        gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
++        ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
++        gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
++        gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
++        cb(gate, "kda_gate", il);
++
++        ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
++        beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
++
++        q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
++        k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
++
++        ggml_tensor * states_all = mctx_cur->get_s_l(il);
++        ggml_tensor * state = build_rs(inp_rs, states_all, hparams.n_embd_s(), n_seqs);
++        state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
++
++        ggml_tensor * out = build_recurrent_attn(
++                inp_rs, states_all, q, k, v, gate, beta, state, il);
++
++        ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
++        out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
++        out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
++        out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
++        out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));
++        cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, out, d_inner, n_tokens));
++        cb(cur, "kda_out", il);
++    } else {
++        ggml_tensor * attn_input = cur;
++        ggml_tensor * q_all;
++        if (layer.wq_a) {
++            q_all = build_lora_mm(layer.wq_a, cur);
++            cb(q_all, "q_a", il);
++            q_all = build_norm(q_all, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
++            cb(q_all, "q_a_norm", il);
++            q_all = build_lora_mm(layer.wq_b, q_all);
++            cb(q_all, "q_b", il);
++        } else {
++            q_all = build_lora_mm(layer.wq, cur);
++        }
++        ggml_tensor * q_nope = ggml_view_3d(ctx0, q_all, qk_nope_head_dim, n_head, n_tokens,
++                ggml_row_size(q_all->type, qk_head_dim),
++                ggml_row_size(q_all->type, qk_head_dim) * n_head, 0);
++        ggml_tensor * q_pe = ggml_view_3d(ctx0, q_all, qk_rope_head_dim, n_head, n_tokens,
++                ggml_row_size(q_all->type, qk_head_dim),
++                ggml_row_size(q_all->type, qk_head_dim) * n_head,
++                ggml_row_size(q_all->type, qk_nope_head_dim));
++
++        ggml_tensor * kv_all = build_lora_mm(layer.wkv_a_mqa, cur);
++        ggml_tensor * kv = ggml_view_2d(ctx0, kv_all, kv_lora_rank, n_tokens,
++                ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim), 0);
++        ggml_tensor * k_pe = ggml_view_3d(ctx0, kv_all, qk_rope_head_dim, 1, n_tokens,
++                ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
++                ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
++                ggml_row_size(kv_all->type, kv_lora_rank));
++
++        q_pe = build_rope(q_pe, inp_pos, il);
++        k_pe = build_rope(k_pe, inp_pos, il);
++        kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
++
++        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
++        q_nope = build_lora_mm(layer.wk_b, q_nope);
++        q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
++
++        ggml_tensor * q = ggml_concat(ctx0, q_nope, q_pe, 0);
++        kv = ggml_reshape_3d(ctx0, kv, kv_lora_rank, 1, n_tokens);
++        ggml_tensor * k = ggml_concat(ctx0, kv, k_pe, 0);
++
++        auto * inp_attn = inp->get_attn();
++        cur = build_attn(inp_attn, nullptr, nullptr,
++                q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
++
++        ggml_tensor * attn_gate = build_lora_mm(layer.wqkv_gate, attn_input);
++        attn_gate = ggml_sigmoid(ctx0, ggml_reshape_3d(ctx0, attn_gate, 1, n_head, n_tokens));
++        cur = ggml_reshape_3d(ctx0, cur, v_head_dim, n_head, n_tokens);
++        cur = ggml_mul(ctx0, cur, attn_gate);
++        cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, cur, v_head_dim * n_head, n_tokens));
++        cb(cur, "mla_out", il);
++    }
+ 
+-    for (int il = 0; il < n_layer; ++il) {
+-        res->t_layer_inp[il] = inpL;
++    if (apply_out_ids && inp_out_ids && crop_before_nextn(inp_out_ids)) {
++        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
++        inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
++    }
++
++    ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+ 
+-        const auto & layer = model.layers[il];
+-        ggml_tensor * inpSA = inpL;
+-        ggml_tensor * cur = build_norm(inpL, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+-        cb(cur, "attn_norm", il);
++    ggml_tensor * ffn_in = (messages && loop) ? control(ffn_inp, message(LOOP_CTRL_FFN), *loop, LOOP_CTRL_FFN) : ffn_inp;
++    cur = build_norm(ffn_in, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+ 
+-        if (hparams.is_recr(il)) {
+-            const auto * mctx_cur = inp_rs->mctx;
+-            ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
+-            ggml_tensor * conv_state_all = build_rs(inp_rs, conv_states_all, conv_states_all->ne[0], n_seqs);
+-
+-            ggml_tensor * q = build_causal_conv1d(
+-                    inp_rs, conv_states_all, conv_state_all, 0, cur, layer.wq, layer.ssm_q_conv,
+-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+-            ggml_tensor * k = build_causal_conv1d(
+-                    inp_rs, conv_states_all, conv_state_all, 1, cur, layer.wk, layer.ssm_k_conv,
+-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+-            ggml_tensor * v = build_causal_conv1d(
+-                    inp_rs, conv_states_all, conv_state_all, 2, cur, layer.wv, layer.ssm_v_conv,
+-                    d_conv, head_dim, n_head, n_seq_tokens, n_seqs, il);
+-
+-            ggml_tensor * gate = build_lora_mm(layer.ssm_f_a, cur);
+-            gate = ggml_add(ctx0, gate, layer.ssm_dt_b);
+-            gate = ggml_reshape_3d(ctx0, gate, head_dim, n_head, n_tokens);
+-            ggml_tensor * a = ggml_reshape_3d(ctx0, layer.ssm_a, 1, n_head, 1);
+-            gate = ggml_scale(ctx0, ggml_sigmoid(ctx0, ggml_mul(ctx0, gate, a)), hparams.kda_gate_lower_bound);
+-            gate = ggml_reshape_4d(ctx0, gate, head_dim, n_head, n_seq_tokens, n_seqs);
+-            cb(gate, "kda_gate", il);
+-
+-            ggml_tensor * beta = build_lora_mm(layer.ssm_beta, cur);
+-            beta = ggml_sigmoid(ctx0, ggml_reshape_4d(ctx0, beta, 1, n_head, n_seq_tokens, n_seqs));
+-
+-            q = build_gdn_l2_norm(ctx0, q, hparams.f_norm_rms_eps);
+-            k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+-
+-            ggml_tensor * states_all = mctx_cur->get_s_l(il);
+-            ggml_tensor * state = build_rs(inp_rs, states_all, hparams.n_embd_s(), n_seqs);
+-            state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
+-
+-            ggml_tensor * out = build_recurrent_attn(
+-                    inp_rs, states_all, q, k, v, gate, beta, state, il);
+-
+-            ggml_tensor * out_gate = build_lora_mm(layer.ssm_g_a, cur);
+-            out_gate = ggml_reshape_3d(ctx0, out_gate, head_dim, n_head, n_tokens);
+-            out = ggml_reshape_3d(ctx0, out, head_dim, n_head, n_tokens);
+-            out = build_norm(out, layer.ssm_o_norm, nullptr, LLM_NORM_RMS, il);
+-            out = ggml_mul(ctx0, out, ggml_sigmoid(ctx0, out_gate));
+-            cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, out, d_inner, n_tokens));
+-            cb(cur, "kda_out", il);
+-        } else {
+-            ggml_tensor * attn_input = cur;
+-            ggml_tensor * q_all;
+-            if (layer.wq_a) {
+-                q_all = build_lora_mm(layer.wq_a, cur);
+-                cb(q_all, "q_a", il);
+-                q_all = build_norm(q_all, layer.attn_q_a_norm, nullptr, LLM_NORM_RMS, il);
+-                cb(q_all, "q_a_norm", il);
+-                q_all = build_lora_mm(layer.wq_b, q_all);
+-                cb(q_all, "q_b", il);
+-            } else {
+-                q_all = build_lora_mm(layer.wq, cur);
+-            }
+-            ggml_tensor * q_nope = ggml_view_3d(ctx0, q_all, qk_nope_head_dim, n_head, n_tokens,
+-                    ggml_row_size(q_all->type, qk_head_dim),
+-                    ggml_row_size(q_all->type, qk_head_dim) * n_head, 0);
+-            ggml_tensor * q_pe = ggml_view_3d(ctx0, q_all, qk_rope_head_dim, n_head, n_tokens,
+-                    ggml_row_size(q_all->type, qk_head_dim),
+-                    ggml_row_size(q_all->type, qk_head_dim) * n_head,
+-                    ggml_row_size(q_all->type, qk_nope_head_dim));
+-
+-            ggml_tensor * kv_all = build_lora_mm(layer.wkv_a_mqa, cur);
+-            ggml_tensor * kv = ggml_view_2d(ctx0, kv_all, kv_lora_rank, n_tokens,
+-                    ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim), 0);
+-            ggml_tensor * k_pe = ggml_view_3d(ctx0, kv_all, qk_rope_head_dim, 1, n_tokens,
+-                    ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
+-                    ggml_row_size(kv_all->type, kv_lora_rank + qk_rope_head_dim),
+-                    ggml_row_size(kv_all->type, kv_lora_rank));
+-
+-            q_pe = build_rope(q_pe, inp_pos, il);
+-            k_pe = build_rope(k_pe, inp_pos, il);
+-            kv = build_norm(kv, layer.attn_kv_a_norm, nullptr, LLM_NORM_RMS, il);
+-
+-            q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
+-            q_nope = build_lora_mm(layer.wk_b, q_nope);
+-            q_nope = ggml_permute(ctx0, q_nope, 0, 2, 1, 3);
+-
+-            ggml_tensor * q = ggml_concat(ctx0, q_nope, q_pe, 0);
+-            kv = ggml_reshape_3d(ctx0, kv, kv_lora_rank, 1, n_tokens);
+-            ggml_tensor * k = ggml_concat(ctx0, kv, k_pe, 0);
+-
+-            cur = build_attn(inp_attn, nullptr, nullptr,
+-                    q, k, kv, nullptr, nullptr, layer.wv_b, kq_scale, il);
+-
+-            ggml_tensor * attn_gate = build_lora_mm(layer.wqkv_gate, attn_input);
+-            attn_gate = ggml_sigmoid(ctx0, ggml_reshape_3d(ctx0, attn_gate, 1, n_head, n_tokens));
+-            cur = ggml_reshape_3d(ctx0, cur, v_head_dim, n_head, n_tokens);
+-            cur = ggml_mul(ctx0, cur, attn_gate);
+-            cur = build_lora_mm(layer.wo, ggml_reshape_2d(ctx0, cur, v_head_dim * n_head, n_tokens));
+-            cb(cur, "mla_out", il);
+-        }
++    if ((uint32_t) ip < hparams.n_layer_dense_lead) {
++        cur = build_ffn(cur,
++                layer.ffn_up, nullptr,
++                layer.ffn_gate, nullptr,
++                layer.ffn_down, nullptr,
++                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
++    } else {
++        ggml_tensor * moe = build_moe_ffn(cur,
++                layer.ffn_gate_inp,
++                layer.ffn_up_exps,
++                layer.ffn_gate_exps,
++                layer.ffn_down_exps,
++                layer.ffn_exp_probs_b,
++                n_expert, n_expert_used,
++                LLM_FFN_SILU,
++                hparams.expert_weights_norm,
++                hparams.expert_weights_scale,
++                (llama_expert_gating_func_type) hparams.expert_gating_func,
++                il);
++        ggml_tensor * shared = build_ffn(cur,
++                layer.ffn_up_shexp, nullptr,
++                layer.ffn_gate_shexp, nullptr,
++                layer.ffn_down_shexp, nullptr,
++                nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
++        cur = ggml_add(ctx0, moe, shared);
++    }
+ 
+-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+-            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+-            inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
+-        }
++    cur = ggml_add(ctx0, cur, ffn_inp);
++    cur = build_cvec(cur, il);
++    cb(cur, "l_out", il);
+ 
+-        ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+-        cur = build_norm(ffn_inp, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
++    return cur;
++}
+ 
+-        if ((uint32_t) il < hparams.n_layer_dense_lead) {
+-            cur = build_ffn(cur,
+-                    layer.ffn_up, nullptr,
+-                    layer.ffn_gate, nullptr,
+-                    layer.ffn_down, nullptr,
+-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-        } else {
+-            ggml_tensor * moe = build_moe_ffn(cur,
+-                    layer.ffn_gate_inp,
+-                    layer.ffn_up_exps,
+-                    layer.ffn_gate_exps,
+-                    layer.ffn_down_exps,
+-                    layer.ffn_exp_probs_b,
+-                    n_expert, n_expert_used,
+-                    LLM_FFN_SILU,
+-                    hparams.expert_weights_norm,
+-                    hparams.expert_weights_scale,
+-                    (llama_expert_gating_func_type) hparams.expert_gating_func,
+-                    il);
+-            ggml_tensor * shared = build_ffn(cur,
+-                    layer.ffn_up_shexp, nullptr,
+-                    layer.ffn_gate_shexp, nullptr,
+-                    layer.ffn_down_shexp, nullptr,
+-                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+-            cur = ggml_add(ctx0, moe, shared);
+-        }
++llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
++    llm_build_delta_net_base(params) {
++    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
++    cb(inpL, "model.input_embed", -1);
+ 
+-        cur = ggml_add(ctx0, cur, ffn_inp);
+-        cur = build_cvec(cur, il);
+-        cb(cur, "l_out", il);
+-        inpL = cur;
++    auto * inp = build_inp_mem_hybrid_k();
++
++    ggml_tensor * inp_pos = build_inp_pos();
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
++
++    GGML_ASSERT(ubatch.n_seqs > 0);
++    GGML_ASSERT(ubatch.equal_seqs());
++    GGML_ASSERT(ubatch.n_tokens == ubatch.n_seq_tokens * ubatch.n_seqs);
++
++    const int n_phys = static_cast<const llama_model_bailingmoe3 &>(model).n_layer_phys();
++
++    for (int il = 0; il < n_phys; ++il) {
++        res->t_layer_inp[il] = inpL;
++        inpL = build_layer(il, il, inpL, inp_pos, inp, inp_out_ids, il == n_phys - 1);
+     }
+ 
+     ggml_tensor * cur = build_norm(inpL, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+diff --git a/src/models/models.h b/src/models/models.h
+index e122d8e..8d7d0dd 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -2294,6 +2294,19 @@ struct llama_model_bailingmoe3 : public llama_model_base {
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
++    // the layers stored in the file
++    virtual int n_layer_phys() const { return hparams.n_layer(); }
++
++    // message controllers of the attention and ffn inputs of a looped layer (bailingmoe3_loop)
++    enum { LOOP_CTRL_ATTN, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
++
++    struct loop_layer {
++        ggml_tensor * msg_query = nullptr;
++        ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
++        ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
++        ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
++    };
++
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
+ 
+@@ -2301,6 +2314,20 @@ struct llama_model_bailingmoe3 : public llama_model_base {
+         ggml_tensor * build_causal_conv1d(llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
+                                           int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
+                                           int64_t d_conv, int64_t head_dim, int64_t n_head, int64_t n_seq_tokens, int64_t n_seqs, int il);
++
++    protected:
++        struct no_build {};
++        graph(const llm_graph_params & params, no_build) : llm_build_delta_net_base(params) {}
++
++        ggml_tensor * mix(ggml_tensor * key_stack, ggml_tensor * raw_stack_t, ggml_tensor * query, ggml_tensor ** out_weights = nullptr);
++        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
++        ggml_tensor * dbg_control = nullptr;
++        int dbg_ctrl_seen = 0;
++        // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
++        ggml_tensor * build_layer(
++                int il, int ip, ggml_tensor * inpL, ggml_tensor * inp_pos,
++                llm_graph_input_mem_hybrid_k * inp, ggml_tensor * inp_out_ids,
++                bool apply_out_ids, ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+     };
+ 
+     struct graph_mtp : public llm_graph_context {
+@@ -2310,6 +2337,37 @@ struct llama_model_bailingmoe3 : public llama_model_base {
+     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+ };
+ 
++// the cache slots after the physical layers repeat the core [core_start, core_end) for each later pass
++struct llama_model_bailingmoe3_loop : public llama_model_bailingmoe3 {
++    llama_model_bailingmoe3_loop(const struct llama_model_params & params) : llama_model_bailingmoe3(params) {}
++    void load_arch_hparams(llama_model_loader & ml) override;
++    void load_arch_tensors(llama_model_loader & ml) override;
++    void post_arch_tensors(llama_model_loader & ml) override;
++
++    int n_layer_phys() const override { return n_phys; }
++    uint32_t graph_nodes_per_tensor() const override { return std::max<uint32_t>(32u, 16u * n_passes); }
++    int layer_phys(int il) const;
++
++    int      n_phys     = 0;
++    uint32_t core_start = 0;
++    uint32_t core_end   = 0;
++    uint32_t n_passes   = 0;
++    uint32_t gate_rank  = 0;
++
++    std::vector<loop_layer> loop_layers;
++
++    ggml_tensor * decision_query   = nullptr;
++    ggml_tensor * decision_query_b = nullptr;
++    ggml_tensor * decision_key     = nullptr;
++    ggml_tensor * decision_key_b   = nullptr;
++
++    struct graph : public llama_model_bailingmoe3::graph {
++        graph(const llm_graph_params & params);
++    };
++
++    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
++};
++
+ struct llama_model_seed_oss : public llama_model_base {
+     llama_model_seed_oss(const struct llama_model_params & params) : llama_model_base(params) {}
+     void load_arch_hparams(llama_model_loader & ml) override;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d..a838486 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -449,3 +449,4 @@ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+     target_compile_definitions(test-export-graph-ops PRIVATE LLAMA_HF_FETCH)
+ endif()
++llama_build(test-loop-msg.cpp LINK llama)
+diff --git a/tests/test-llama-archs.cpp b/tests/test-llama-archs.cpp
+index d2f2210..f7fda29 100644
+--- a/tests/test-llama-archs.cpp
++++ b/tests/test-llama-archs.cpp
+@@ -335,6 +335,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+         n_layer = 6; // 1 layer per stack x 2 h-cycles x (2 l-cycles + 1) cache slots
+     } else if (arch == LLM_ARCH_BAILINGMOE2_LOOP) {
+         n_layer = 3;
++    } else if (arch == LLM_ARCH_BAILINGMOE3_LOOP) {
++        n_embd  = 128;
++        n_head  = 1;
++        n_ff    = 192;
++        n_layer = 8; // 3 prelude + 4 looped core + 1 coda
+     } else if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+         n_embd  = 128;
+         n_head  = 4;
+@@ -390,7 +395,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+ 
+     if (arch == LLM_ARCH_PLAMO2 || arch == LLM_ARCH_JAMBA || arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE ||
+             arch == LLM_ARCH_GRANITE_HYBRID || arch == LLM_ARCH_LFM2 || arch == LLM_ARCH_LFM2MOE || arch == LLM_ARCH_LFM3 ||
+-            arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 ||
++            arch == LLM_ARCH_KIMI_LINEAR || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_BAILINGMOE3_LOOP || arch == LLM_ARCH_KIMI_K3 || arch == LLM_ARCH_KIMI_K31 ||
+             arch == LLM_ARCH_GLM5_NEXT || arch == LLM_ARCH_HY_V4_FLASH || arch == LLM_ARCH_RAON1_MINI
+             ) {
+         GGML_ASSERT(n_layer >= 2);
+@@ -443,6 +448,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+             || arch == LLM_ARCH_DOTS3NOTE
+             || arch == LLM_ARCH_KIMI_LINEAR
+             || arch == LLM_ARCH_BAILINGMOE3
++            || arch == LLM_ARCH_BAILINGMOE3_LOOP
+             || arch == LLM_ARCH_KIMI_K3
+             || arch == LLM_ARCH_KIMI_K31
+             || arch == LLM_ARCH_RAON1_MINI
+@@ -613,7 +619,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+     ms.add_kv(LLM_KV_ATTENTION_INDEXER_LOCAL_BLOCKS, uint32_t(1));
+     // mrope sections count rope pairs; Ling 3.0 VL files carry [t, h, w] sections
+     // summing to n_rot / 2 (n_rot is 64 in this fixture)
+-    if (arch == LLM_ARCH_BAILINGMOE3) {
++    if (arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_BAILINGMOE3_LOOP) {
+         ms.add_kv(LLM_KV_ROPE_DIMENSION_SECTIONS, std::vector<uint32_t>({8, 12, 12, 0}));
+     } else if (arch == LLM_ARCH_HY_V4_FLASH) {
+         // the published files carry the VL sections, so the text model runs the M-RoPE path
+@@ -789,6 +795,15 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const
+         ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
+     }
+ 
++    if (arch == LLM_ARCH_BAILINGMOE3_LOOP) {
++        const uint32_t loop_start = n_layer >= 8 ? 3u : 1u;
++        const uint32_t loop_end   = n_layer >= 8 ? 7u : 2u;
++        ms.add_kv(LLM_KV_LOOP_START,     loop_start);
++        ms.add_kv(LLM_KV_LOOP_END,       loop_end);
++        ms.add_kv(LLM_KV_LOOP_COUNT,     uint32_t(2));
++        ms.add_kv(LLM_KV_LOOP_GATE_RANK, uint32_t(8));
++    }
++
+     if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+         const bool loop = arch == LLM_ARCH_INKLING2_LOOP;
+         ms.add_kv(LLM_KV_ATTENTION_RELATIVE_LENGTH,   uint32_t(4));
+@@ -1209,6 +1224,7 @@ static bool moe_mandatory(const llm_arch arch) {
+         case LLM_ARCH_BAILINGMOE2:
+         case LLM_ARCH_BAILINGMOE2_LOOP:
+         case LLM_ARCH_BAILINGMOE3:
++        case LLM_ARCH_BAILINGMOE3_LOOP:
+         case LLM_ARCH_DOTS1:
+         case LLM_ARCH_AFMOE:
+         case LLM_ARCH_BEAM:
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 8bceea6..2fe4ea7 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -244,6 +244,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
+             out = {"decisions"};
+             break;
+         case COMMON_DECISION_TYPE_GRANITE_SWITCH:
++        case COMMON_DECISION_TYPE_LINGDT:
+             out = {"text", "decisions"};
+             break;
+         default:
+diff --git a/tools/server/server-decision.cpp b/tools/server/server-decision.cpp
+index 32eeec3..0d21a21 100644
+--- a/tools/server/server-decision.cpp
++++ b/tools/server/server-decision.cpp
+@@ -162,6 +162,9 @@ void server_decision_context::init(const llama_model * model) {
+         noul_criteria_order = true;
+         strict_payload      = true;
+         canonical_legend    = true;
++    } else if (model_type == COMMON_DECISION_TYPE_LINGDT) {
++        n_options_max   = 255;
++        noul_true_first = true;
+     } else if (model_type == COMMON_DECISION_TYPE_LFM2_D1 || model_type == COMMON_DECISION_TYPE_LFM3_D1 || model_type == COMMON_DECISION_TYPE_LFM3_D1_OMNI) {
+         n_options_max   = 255;
+         noul_true_first = true;
+@@ -1197,7 +1200,7 @@ void server_decision_context::fill_task(
+         const mtmd_helper_init_opt & init_opt,
+         server_task & task) const {
+     // each question has its own prompt, with the spans that the head reads
+-    if (type == COMMON_DECISION_TYPE_VLLM_DECISION2) {
++    if (type == COMMON_DECISION_TYPE_VLLM_DECISION2 || type == COMMON_DECISION_TYPE_LINGDT) {
+         fill_task_joint(state, { question }, files, mctx, init_opt, task);
+         return;
+     }
+diff --git a/tools/server/server-decision.h b/tools/server/server-decision.h
+index 175aa46..a64763c 100644
+--- a/tools/server/server-decision.h
++++ b/tools/server/server-decision.h
+@@ -46,6 +46,7 @@ struct server_decision_context {
+             case COMMON_DECISION_TYPE_NIMBLE:
+             case COMMON_DECISION_TYPE_PPLX_DECIDER:
+             case COMMON_DECISION_TYPE_VLLM_DECISION2:
++            case COMMON_DECISION_TYPE_LINGDT:
+             case COMMON_DECISION_TYPE_LFM2_D1:
+             case COMMON_DECISION_TYPE_H2O_LIGHTNING:
+                 return true;
+@@ -76,6 +77,7 @@ struct server_decision_context {
+             case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
+             case COMMON_DECISION_TYPE_LFM3_D1:
+             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
++            case COMMON_DECISION_TYPE_LINGDT:
+                 return true;
+             default:
+                 return false;
