@@ -49,6 +49,10 @@ class Checkpoint:
 MODELS = {
     "q4": Checkpoint("WebBrain-LingLoop-2-8B-A1.3B-Q4_K_M.gguf", 4848723072,
                      "cf0028d74650c1aba72e8ffc04bf5f916e045aac84dc44b18ac15b307d1dfc57"),
+    "q6": Checkpoint("WebBrain-LingLoop-2-8B-A1.3B-Q6_K.gguf", 6549799104,
+                     "5a054e2435a66856c320ea15c7aff5e7a655a652d3ec3a0ed82e8d2fcc8536ea"),
+    "iq3": Checkpoint("WebBrain-LingLoop-2-8B-A1.3B-IQ3_M.gguf", 3634776192,
+                      "b05d34e27916a2b18a4fede00576cbc4f4d0dc7da937f4464acfdec90e5c2fd1"),
 }
 MMPROJ = Checkpoint("mmproj-WebBrain-LingLoop-2-BF16.gguf", 879220640,
                     "6dab09e1bda1a44fcfd8cf3be517094477ffb0ffc78e8ca0a2bc3f122c70002c")
