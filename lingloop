@@ -19,8 +19,8 @@ from scripts.placement import PlanError, RESERVE_MIB, available_mib, measure, pr
 ROOT = Path(__file__).resolve().parent
 BINARY = ROOT / "build/bin" / ("llama-server.exe" if os.name == "nt" else "llama-server")
 MODEL_DIR = ROOT / "models"
-MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-GGUF"
-MODEL_REV = "d56d5d57ec98373a7db75a6a72f490e24c38e688"
+MODEL_REPO = "webbrain-one/WebBrain-LingLoop-2-8B-A1.3B-GGUF"
+MODEL_REV = "main"
 MLX_MODEL_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-MLX-4bit"
 MLX_MODEL_REV = "477ac2d0f72876090c4204008510676ab39d53c4"
 MLX_MODEL_DIRNAME = "lingloop-mlx-4bit"
@@ -47,12 +47,12 @@ class Checkpoint:
 
 
 MODELS = {
-    "q4": Checkpoint("WebBrain-LingLoop-8B-A1.3B-Q4_K_M-BF16Out.gguf", 5133093984,
-                     "d3a42b485764e2631a20e3ba780a453877da44cb3c412849d33ca200b740ecee"),
-    "iq3": Checkpoint("WebBrain-LingLoop-8B-A1.3B-IQ3_M-Mixed-BF16Out.gguf", 4344302912,
-                      "85871ec04c03be0769949d66de9b24dbc3f3b880042893c832567782d4b2c16f"),
+    "q4": Checkpoint("WebBrain-LingLoop-2-8B-A1.3B-Q4_K_M.gguf", 4848723072,
+                     "cf0028d74650c1aba72e8ffc04bf5f916e045aac84dc44b18ac15b307d1dfc57"),
 }
-MODELS_BY_FILENAME = {checkpoint.filename: checkpoint for checkpoint in MODELS.values()}
+MMPROJ = Checkpoint("mmproj-WebBrain-LingLoop-2-BF16.gguf", 879220640,
+                    "6dab09e1bda1a44fcfd8cf3be517094477ffb0ffc78e8ca0a2bc3f122c70002c")
+MODELS_BY_FILENAME = {checkpoint.filename: checkpoint for checkpoint in [*MODELS.values(), MMPROJ]}
 
 
 def verify_model(path, checkpoint):
@@ -115,6 +115,10 @@ def launch_args(args, device, model, placement, cache=0, microbatch=None, slots=
         env["LINGLOOP_STRICT_EXPERTS"] = "1"
         if device.name.startswith("CUDA"):
             env["GGML_CUDA_DISABLE_GRAPHS"] = "1"
+    if not getattr(args, "no_vision", False):
+        mmproj = args.model_dir / MMPROJ.filename
+        if mmproj.is_file():
+            cmd.extend(["--mmproj", str(mmproj)])
     if args.verbose:
         cmd.extend(["--verbosity", "4"])
     if args.threads is not None:
@@ -362,6 +366,10 @@ def launch_mlx(args):
     if args.command == "download":
         return subprocess.call(cmd + ["--download"])
     cmd.extend(["--alias", args.alias, "--host", args.host, "--port", str(args.port), "--context", str(args.ctx_size)])
+    if not getattr(args, "no_vision", False):
+        mmproj = args.model_dir / MMPROJ.filename
+        if mmproj.is_file():
+            cmd.extend(["--mmproj", str(mmproj)])
     if args.verbose:
         cmd.append("--verbose")
     if args.plan_only:
@@ -384,6 +392,7 @@ def main():
     add_model_options(serve)
     serve.add_argument("-m", "--model", type=Path, help="use an existing GGUF instead of choosing a quantization")
     serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--no-vision", action="store_true", help="disable multimodal mmproj loading")
     serve.add_argument("--port", type=int, default=8080)
     serve.add_argument("--alias", default="lingloop")
     serve.add_argument("--ctx-size", "--n_ctx_slot", type=int,
